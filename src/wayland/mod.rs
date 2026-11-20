@@ -902,6 +902,16 @@ impl WaylandConnection {
         })
     }
 
+    /// The current mode of the output with the given global name, once its
+    /// first `done` has arrived.
+    fn output_mode(&self, output_global_name: u32) -> Option<(u32, u32)> {
+        self.state.outputs.iter().find_map(|(_, info)| {
+            let info = info.lock().ok()?;
+            (info.global_name == output_global_name && info.done)
+                .then_some((info.width, info.height))
+        })
+    }
+
     /// Process pending capture commands from backends.
     ///
     /// Routes to ext-image-copy-capture when available, falling back to
@@ -919,6 +929,7 @@ impl WaylandConnection {
                     cursor_mode,
                 } => {
                     let output = self.find_output(output_global_name);
+                    let mode = self.output_mode(output_global_name);
                     match output {
                         Some(output) => {
                             if use_ext {
@@ -930,6 +941,9 @@ impl WaylandConnection {
                                     node_id,
                                     paint_cursors,
                                 );
+                                if let Some((w, h)) = mode {
+                                    self.state.ext_capture.note_output_mode(node_id, w, h);
+                                }
                             } else {
                                 self.state.screencopy.start_capture(
                                     &self.queue_handle,
@@ -938,6 +952,9 @@ impl WaylandConnection {
                                     node_id,
                                     cursor_mode,
                                 );
+                                if let Some((w, h)) = mode {
+                                    self.state.screencopy.note_output_mode(node_id, w, h);
+                                }
                             }
                         }
                         None => {

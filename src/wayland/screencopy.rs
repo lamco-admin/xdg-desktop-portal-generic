@@ -248,6 +248,9 @@ pub struct ActiveCapture {
     damage_requested: bool,
     /// `damage` events received for the current frame.
     pending_damage: Vec<DamageRect>,
+    /// The output's mode (`wl_output.mode`, in pixels) when this capture last
+    /// saw it, so a later `done` can tell a real mode change from a repeat.
+    output_mode: Option<(u32, u32)>,
 }
 
 impl ActiveCapture {
@@ -446,9 +449,71 @@ impl ScreencopyState {
             frames_delivered: 0,
             damage_requested: false,
             pending_damage: Vec::new(),
+            output_mode: None,
         };
 
         self.captures.insert(node_id, capture);
+    }
+
+    /// Record the mode the captured output has now, as the baseline a later
+    /// change is measured against. Called right after [`Self::start_capture`].
+    pub(crate) fn note_output_mode(&mut self, node_id: u32, width: u32, height: u32) {
+        if let Some(capture) = self.captures.get_mut(&node_id)
+            && width > 0
+            && height > 0
+        {
+            capture.output_mode = Some((width, height));
+        }
+    }
+
+    /// The output `output_global_name` announced its mode (a `wl_output.done`).
+    ///
+    /// When the mode really changed, the frame pending on each continuous
+    /// capture of that output is dropped and a new one requested at once. A
+    /// frame asked for before the change may be held for damage that a mode
+    /// change doesn't produce; the new frame's buffer has the new size, so it
+    /// is taken as a plain copy (see [`wants_damage`]) and arrives at once.
+    pub(crate) fn on_output_mode(
+        &mut self,
+        output_global_name: u32,
+        width: u32,
+        height: u32,
+        qh: &QueueHandle<WaylandState>,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let mut renew = Vec::new();
+        for capture in self.captures.values_mut() {
+            if capture.output_global_name != output_global_name
+                || capture.screenshot_reply.is_some()
+            {
+                continue;
+            }
+            if super::ext_capture::mode_changed(capture.output_mode, (width, height)) {
+                renew.push(capture.node_id);
+            }
+            capture.output_mode = Some((width, height));
+        }
+        for node_id in renew {
+            let Some(capture) = self.captures.get_mut(&node_id) else {
+                continue;
+            };
+            let Some(frame) = capture.pending_frame.take() else {
+                // No frame outstanding: the next request is already the new size's.
+                continue;
+            };
+            frame.destroy();
+            capture.pending_damage.clear();
+            tracing::info!(
+                node_id,
+                output = output_global_name,
+                width,
+                height,
+                "Output mode changed: asking for a new screencopy frame at once"
+            );
+            self.issue_next_frame_request(node_id, qh);
+        }
     }
 
     /// Start a one-shot screenshot capture of an output.
@@ -494,6 +559,7 @@ impl ScreencopyState {
             frames_delivered: 0,
             damage_requested: false,
             pending_damage: Vec::new(),
+            output_mode: None,
         };
 
         self.captures.insert(screenshot_id, capture);

@@ -157,6 +157,20 @@ pub struct ActiveExtCapture {
     /// "now" on every issued request; consulted by
     /// `request_next_frame`/`pump_paced_requests` to pace the capture loop.
     next_request_due: Instant,
+    /// Whether the session paints the cursor into frames, kept so a restart
+    /// asks for the same.
+    paint_cursors: bool,
+    /// The output's mode (`wl_output.mode`, in pixels) when this capture last
+    /// saw it, so a later `done` can tell a real mode change from a repeat.
+    output_mode: Option<(u32, u32)>,
+}
+
+/// Whether an output's newly announced mode means its captures must restart:
+/// only when a mode was known and it differs. The first announcement is a
+/// baseline. Compared with the last announced mode and never with the buffer
+/// size, which differs on a rotated output and would restart it every time.
+pub(super) fn mode_changed(known: Option<(u32, u32)>, announced: (u32, u32)) -> bool {
+    matches!(known, Some(prev) if prev != announced)
 }
 
 /// Central ext-image-copy-capture state, stored in WaylandState.
@@ -271,9 +285,100 @@ impl ExtCaptureState {
             timeout_reported: false,
             capture_started: None,
             next_request_due: Instant::now() + self.min_frame_interval,
+            paint_cursors,
+            output_mode: None,
         };
 
         self.captures.insert(node_id, capture);
+    }
+
+    /// Record the mode the captured output has now, as the baseline a later
+    /// change is measured against. Called right after [`Self::start_capture`].
+    pub(crate) fn note_output_mode(&mut self, node_id: u32, width: u32, height: u32) {
+        if let Some(capture) = self.captures.get_mut(&node_id)
+            && width > 0
+            && height > 0
+        {
+            capture.output_mode = Some((width, height));
+        }
+    }
+
+    /// The output `output_global_name` announced its mode (a `wl_output.done`).
+    ///
+    /// When the mode really changed, every continuous capture of that output
+    /// starts a new session, which the compositor must answer with the
+    /// current buffer constraints. Hyprland sends an existing session no new
+    /// constraints on a mode change and keeps the pending frame waiting for
+    /// damage, so the first frame at the new size came only once something on
+    /// screen moved (51 s on a still desktop). A compositor that does send
+    /// them loses one frame's worth of latency at most.
+    pub(crate) fn on_output_mode(
+        &mut self,
+        output_global_name: u32,
+        width: u32,
+        height: u32,
+        qh: &QueueHandle<WaylandState>,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let mut restart = Vec::new();
+        for capture in self.captures.values_mut() {
+            if capture.output_global_name != output_global_name
+                || capture.screenshot_reply.is_some()
+                || capture.stopped
+            {
+                continue;
+            }
+            if mode_changed(capture.output_mode, (width, height)) {
+                restart.push(capture.node_id);
+            }
+            capture.output_mode = Some((width, height));
+        }
+        for node_id in restart {
+            tracing::info!(
+                node_id,
+                output = output_global_name,
+                width,
+                height,
+                "Output mode changed: restarting the ext capture session for its new constraints"
+            );
+            self.restart_session(node_id, qh);
+        }
+    }
+
+    /// Replace a capture's session (and source) with new ones on the same
+    /// output, keeping its node ID and options. The new session's constraint
+    /// events start the frame loop again through [`Self::on_session_done`].
+    fn restart_session(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
+        let (Some(source_manager), Some(manager)) =
+            (self.source_manager.clone(), self.manager.clone())
+        else {
+            return;
+        };
+        let Some(capture) = self.captures.get_mut(&node_id) else {
+            return;
+        };
+        if let Some(frame) = capture.pending_frame.take() {
+            frame.destroy();
+        }
+        capture.pending_damage.clear();
+        capture.session.destroy();
+        capture.source.destroy();
+        let options = if capture.paint_cursors {
+            ext_image_copy_capture_manager_v1::Options::PaintCursors
+        } else {
+            ext_image_copy_capture_manager_v1::Options::empty()
+        };
+        let source = source_manager.create_source(&capture.output, qh, node_id);
+        capture.session = manager.create_session(&source, options, qh, node_id);
+        capture.source = source;
+        capture.constraints = BufferConstraints::default();
+        capture.shm_buffer = None;
+        capture.created_at = Instant::now();
+        capture.timeout_reported = false;
+        capture.capture_started = None;
+        capture.next_request_due = Instant::now();
     }
 
     /// Start a one-shot screenshot capture via the ext protocol.
@@ -322,6 +427,8 @@ impl ExtCaptureState {
             timeout_reported: false,
             capture_started: None,
             next_request_due: Instant::now(),
+            paint_cursors: true,
+            output_mode: None,
         };
 
         self.captures.insert(screenshot_id, capture);
@@ -821,6 +928,13 @@ impl ExtCaptureState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mode_change_restarts_only_after_a_baseline() {
+        assert!(!mode_changed(None, (1920, 1080)));
+        assert!(!mode_changed(Some((1920, 1080)), (1920, 1080)));
+        assert!(mode_changed(Some((1280, 800)), (1920, 1080)));
+    }
 
     #[test]
     fn test_buffer_constraints_default() {

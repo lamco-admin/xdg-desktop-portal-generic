@@ -511,14 +511,16 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
 
 impl Dispatch<WlOutput, Arc<Mutex<OutputInfo>>> for WaylandState {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _proxy: &WlOutput,
         event: <WlOutput as wayland_client::Proxy>::Event,
         data: &Arc<Mutex<OutputInfo>>,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         use wayland_client::protocol::wl_output::Event;
+        // The output's mode as of a `done`, handed to the captures below once the lock is released.
+        let mut announced = None;
         if let Ok(mut info) = data.lock() {
             match event {
                 Event::Geometry {
@@ -580,9 +582,22 @@ impl Dispatch<WlOutput, Arc<Mutex<OutputInfo>>> for WaylandState {
                         info.refresh,
                         info.name.as_deref().unwrap_or("unnamed"),
                     );
+                    announced = Some((info.global_name, info.width, info.height));
                 }
                 _ => {}
             }
+        }
+        // A mode change doesn't always reach a capture on its own: Hyprland neither sends an
+        // ext-image-copy-capture session its new constraints nor ends the frame waiting for damage
+        // until something on screen changes, which held the first frame at the new size for 50 s on
+        // a still desktop. The captures restart themselves when the output's mode really changed.
+        if let Some((global_name, width, height)) = announced {
+            state
+                .ext_capture
+                .on_output_mode(global_name, width, height, qh);
+            state
+                .screencopy
+                .on_output_mode(global_name, width, height, qh);
         }
     }
 }
