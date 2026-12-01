@@ -1385,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "xdg-desktop-portal-generic"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "anyhow",
  "enumflags2",

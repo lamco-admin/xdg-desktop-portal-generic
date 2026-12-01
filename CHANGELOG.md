@@ -7,11 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.4] - 2026-11-30
+
 ### Fixed
 
-- Encode ScreenCast and combined RemoteDesktop stream sizes as signed D-Bus
-  `(ii)` tuples, matching the portal specification and the frontend's geometry
-  decoding for absolute input.
+- **Stream sizes are sent as `(ii)`, as the portal specification gives them.**
+  The ScreenCast and combined RemoteDesktop stream results sent `size` as
+  `(uu)`, and xdg-desktop-portal looks it up with exactly `(ii)`, so it got no
+  size for any stream. The frontend checks absolute pointer motion against
+  that size. Contributed by ParticleG (@ParticleG) in #2.
+
+### Added
+
+- **Prebuilt release tarballs** for x86_64 and aarch64, requested in #5. Each
+  holds the binary, the portal, D-Bus and systemd files, and `install.sh`,
+  which puts them where `make install` does. They're built on Debian 12, so
+  they need glibc 2.34 or newer, and they're GPG-signed along with a
+  `SHA256SUMS`. `packaging/dist.sh` builds one.
 
 ## [2.0.3] - 2026-11-26
 

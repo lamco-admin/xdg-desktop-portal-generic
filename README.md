@@ -86,6 +86,26 @@ make build
 
 ## Installation
 
+### From a release tarball
+
+Each release from 2.0.4 on has x86_64 and aarch64 tarballs on the
+[releases page](https://github.com/lamco-admin/xdg-desktop-portal-generic/releases).
+They need glibc 2.34 or newer (Debian 12, Ubuntu 22.04, Fedora 35, RHEL 9
+and later) with PipeWire 0.3 or 1.x. Check the signature, unpack and install:
+
+```sh
+gpg --keyserver keys.openpgp.org --recv-keys CA11F781516743D5D9A1A12F17B95B68A50CD3A7
+gpg --verify SHA256SUMS.asc SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+tar xzf xdg-desktop-portal-generic-2.0.4-x86_64-linux-gnu.tar.gz
+cd xdg-desktop-portal-generic-2.0.4-x86_64-linux-gnu
+sudo ./install.sh
+```
+
+`sudo ./install.sh --uninstall` removes the same files.
+
+### From source
+
 ```sh
 sudo make install
 ```
