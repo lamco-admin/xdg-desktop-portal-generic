@@ -18,16 +18,16 @@ use std::{
 };
 
 use wayland_client::{
-    QueueHandle,
+    QueueHandle, WEnum,
     protocol::{
         wl_buffer::WlBuffer,
-        wl_output::WlOutput,
+        wl_output::{self, WlOutput},
         wl_shm::{self, WlShm},
         wl_shm_pool::WlShmPool,
     },
 };
 use wayland_protocols_wlr::screencopy::v1::client::{
-    zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
+    zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 
@@ -248,6 +248,8 @@ pub struct ActiveCapture {
     damage_requested: bool,
     /// `damage` events received for the current frame.
     pending_damage: Vec<DamageRect>,
+    /// The current frame's `flags` event, kept until `ready`.
+    pending_layout: FrameLayout,
     /// The output's mode (`wl_output.mode`, in pixels) when this capture last
     /// saw it, so a later `done` can tell a real mode change from a repeat.
     output_mode: Option<(u32, u32)>,
@@ -289,6 +291,46 @@ fn wants_damage(
     damage_available && frames_delivered > 0 && !is_screenshot && !buffer_changed
 }
 
+/// What the compositor said about the layout of a captured frame's rows.
+///
+/// Both capture protocols state it once per frame, before `ready`:
+/// `zwlr_screencopy_frame_v1` in its `flags` event (`y_invert`), and
+/// `ext_image_copy_capture_frame_v1` in its `transform` event ("the transform
+/// that the compositor has applied to the buffer contents"). A frame for which
+/// neither arrived has the default: rows top-down, no transform.
+///
+/// The pixels in [`RawFrame::data`] are as the compositor wrote them. Nothing
+/// here is applied to them, so a consumer that wants an upright picture has to
+/// read this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameLayout {
+    /// The rows run bottom-up (wlr-screencopy's `y_invert`).
+    pub y_inverted: bool,
+    /// The transform applied to the buffer contents (ext-image-copy-capture).
+    pub transform: wl_output::Transform,
+}
+
+impl Default for FrameLayout {
+    fn default() -> Self {
+        Self {
+            y_inverted: false,
+            transform: wl_output::Transform::Normal,
+        }
+    }
+}
+
+impl FrameLayout {
+    /// Whether a wlr-screencopy `flags` event has `y_invert` set. A flag this
+    /// build doesn't know still leaves the `y_invert` bit readable.
+    pub(crate) fn y_inverted_in(flags: WEnum<zwlr_screencopy_frame_v1::Flags>) -> bool {
+        let y_invert = zwlr_screencopy_frame_v1::Flags::YInvert;
+        match flags {
+            WEnum::Value(known) => known.contains(y_invert),
+            WEnum::Unknown(bits) => bits & y_invert.bits() != 0,
+        }
+    }
+}
+
 /// Central screencopy state, stored in WaylandState.
 #[derive(Default)]
 /// Raw frame data sent through the direct frame channel.
@@ -324,6 +366,9 @@ pub struct RawFrame {
     /// whose damage came as more rectangles than are worth tracking.
     /// Populated on the `ext-image-copy-capture` path too, see `ext_capture.rs`.
     pub damage_regions: Vec<DamageRect>,
+    /// What the compositor said about the layout of `data`'s rows. Not applied
+    /// to `data`.
+    pub layout: FrameLayout,
 }
 
 /// Screencopy protocol state for wlr-screencopy-unstable-v1.
@@ -449,6 +494,7 @@ impl ScreencopyState {
             frames_delivered: 0,
             damage_requested: false,
             pending_damage: Vec::new(),
+            pending_layout: FrameLayout::default(),
             output_mode: None,
         };
 
@@ -505,6 +551,7 @@ impl ScreencopyState {
             };
             frame.destroy();
             capture.pending_damage.clear();
+            capture.pending_layout = FrameLayout::default();
             tracing::info!(
                 node_id,
                 output = output_global_name,
@@ -559,6 +606,7 @@ impl ScreencopyState {
             frames_delivered: 0,
             damage_requested: false,
             pending_damage: Vec::new(),
+            pending_layout: FrameLayout::default(),
             output_mode: None,
         };
 
@@ -692,6 +740,8 @@ impl ScreencopyState {
             );
             capture.damage_requested = with_damage;
             capture.pending_damage.clear();
+            // `flags` comes after the copy and before `ready`, once per frame.
+            capture.pending_layout = FrameLayout::default();
             if with_damage {
                 frame.copy_with_damage(&buf.buffer);
             } else {
@@ -710,6 +760,14 @@ impl ScreencopyState {
         };
         if capture.pending_damage.len() <= MAX_DAMAGE_RECTS {
             capture.pending_damage.push(rect);
+        }
+    }
+
+    /// Handle a `flags` event: what the compositor says about the rows of the
+    /// frame being copied, sent once before `ready`.
+    pub fn on_frame_flags(&mut self, node_id: u32, y_inverted: bool) {
+        if let Some(capture) = self.captures.get_mut(&node_id) {
+            capture.pending_layout.y_inverted = y_inverted;
         }
     }
 
@@ -738,7 +796,7 @@ impl ScreencopyState {
             );
         }
         // Read pixel data from the SHM buffer
-        let (data, width, height, stride, format_raw, is_screenshot, damage_regions) = {
+        let (data, width, height, stride, format_raw, is_screenshot, damage_regions, layout) = {
             let Some(capture) = self.captures.get_mut(&node_id) else {
                 return;
             };
@@ -749,6 +807,7 @@ impl ScreencopyState {
             }
             capture.frames_delivered += 1;
             let damage_regions = capture.take_damage();
+            let layout = std::mem::take(&mut capture.pending_layout);
 
             let Some(buf) = &capture.shm_buffer else {
                 tracing::error!(node_id, "Frame ready but no SHM buffer");
@@ -774,6 +833,7 @@ impl ScreencopyState {
                 format_raw,
                 is_screenshot,
                 damage_regions,
+                layout,
             )
         };
 
@@ -806,6 +866,7 @@ impl ScreencopyState {
                     stride,
                     format_raw,
                     damage_regions,
+                    layout,
                 };
                 if tx.send(frame).is_err() {
                     tracing::warn!(node_id, "Direct frame channel closed");
@@ -954,6 +1015,41 @@ impl ScreencopyState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_nothing_was_said_about_is_top_down_and_untransformed() {
+        assert_eq!(
+            FrameLayout::default(),
+            FrameLayout {
+                y_inverted: false,
+                transform: wl_output::Transform::Normal,
+            }
+        );
+        assert_eq!(RawFrame::default().layout, FrameLayout::default());
+    }
+
+    #[test]
+    fn y_invert_is_read_from_the_flags_event() {
+        use zwlr_screencopy_frame_v1::Flags;
+
+        assert!(FrameLayout::y_inverted_in(WEnum::Value(Flags::YInvert)));
+        assert!(!FrameLayout::y_inverted_in(WEnum::Value(Flags::empty())));
+        // A later protocol revision's flag beside it doesn't hide the bit.
+        assert!(FrameLayout::y_inverted_in(WEnum::Unknown(0b11)));
+        assert!(!FrameLayout::y_inverted_in(WEnum::Unknown(0b10)));
+    }
+
+    #[test]
+    fn a_frame_takes_its_layout_and_leaves_none_for_the_next() {
+        let mut pending = FrameLayout {
+            y_inverted: true,
+            transform: wl_output::Transform::Flipped180,
+        };
+        let taken = std::mem::take(&mut pending);
+        assert!(taken.y_inverted);
+        assert_eq!(taken.transform, wl_output::Transform::Flipped180);
+        assert_eq!(pending, FrameLayout::default());
+    }
 
     #[test]
     fn test_buffer_format_info() {

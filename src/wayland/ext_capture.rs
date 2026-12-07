@@ -32,7 +32,7 @@ use std::{
 use wayland_client::{
     QueueHandle,
     protocol::{
-        wl_output::WlOutput,
+        wl_output::{self, WlOutput},
         wl_shm::{self, WlShm},
     },
 };
@@ -50,7 +50,7 @@ use wayland_protocols::ext::{
 
 use super::{
     dispatch::WaylandState,
-    screencopy::{BufferFormatInfo, ShmFrameBuffer},
+    screencopy::{BufferFormatInfo, FrameLayout, ShmFrameBuffer},
 };
 use crate::{pipewire::PipeWireManager, types::DamageRect, wayland::ScreenshotData};
 
@@ -142,6 +142,8 @@ pub struct ActiveExtCapture {
     /// frame's `capture()` request, applied (and cleared) on `ready`. A
     /// frame can carry multiple `damage` events before `ready`, per spec.
     pub pending_damage: Vec<DamageRect>,
+    /// The current frame's `transform` event, kept until `ready`.
+    pending_layout: FrameLayout,
     /// Whether the session has been stopped by the compositor.
     pub stopped: bool,
     /// If set, this is a one-shot screenshot capture.
@@ -279,6 +281,7 @@ impl ExtCaptureState {
             shm_buffer: None,
             pending_frame: None,
             pending_damage: Vec::new(),
+            pending_layout: FrameLayout::default(),
             stopped: false,
             screenshot_reply: None,
             created_at: Instant::now(),
@@ -363,6 +366,7 @@ impl ExtCaptureState {
             frame.destroy();
         }
         capture.pending_damage.clear();
+        capture.pending_layout = FrameLayout::default();
         capture.session.destroy();
         capture.source.destroy();
         let options = if capture.paint_cursors {
@@ -421,6 +425,7 @@ impl ExtCaptureState {
             shm_buffer: None,
             pending_frame: None,
             pending_damage: Vec::new(),
+            pending_layout: FrameLayout::default(),
             stopped: false,
             screenshot_reply: Some(reply),
             created_at: Instant::now(),
@@ -620,7 +625,7 @@ impl ExtCaptureState {
             .and_then(|c| c.capture_started)
             .map(|start| start.elapsed());
 
-        let (data, width, height, stride, format_raw, is_screenshot, damage_regions) = {
+        let (data, width, height, stride, format_raw, is_screenshot, damage_regions, layout) = {
             let Some(capture) = self.captures.get_mut(&node_id) else {
                 return;
             };
@@ -645,6 +650,7 @@ impl ExtCaptureState {
             let format_raw = buf.format.format_raw;
             let is_screenshot = capture.screenshot_reply.is_some();
             let damage_regions = std::mem::take(&mut capture.pending_damage);
+            let layout = std::mem::take(&mut capture.pending_layout);
 
             (
                 data,
@@ -654,6 +660,7 @@ impl ExtCaptureState {
                 format_raw,
                 is_screenshot,
                 damage_regions,
+                layout,
             )
         };
 
@@ -699,6 +706,7 @@ impl ExtCaptureState {
                     stride,
                     format_raw,
                     damage_regions,
+                    layout,
                 };
                 if tx.send(frame).is_err() {
                     tracing::warn!(node_id, "ext capture: direct frame channel closed");
@@ -727,6 +735,14 @@ impl ExtCaptureState {
         }
     }
 
+    /// Handle a `transform` event from a capture frame: the transform the
+    /// compositor applied to the buffer contents, sent before `ready`.
+    pub fn on_frame_transform(&mut self, node_id: u32, transform: wl_output::Transform) {
+        if let Some(capture) = self.captures.get_mut(&node_id) {
+            capture.pending_layout.transform = transform;
+        }
+    }
+
     /// Handle the `failed` event from a capture frame.
     pub fn on_frame_failed(&mut self, node_id: u32, reason: u32, qh: &QueueHandle<WaylandState>) {
         if let Some(capture) = self.captures.get_mut(&node_id) {
@@ -738,6 +754,8 @@ impl ExtCaptureState {
             // get a fresh damage sequence relative to the last frame we
             // actually read.
             capture.pending_damage.clear();
+            // Nor does what it said about its rows carry over to the retry.
+            capture.pending_layout = FrameLayout::default();
 
             // For screenshots, send error and remove
             if capture.screenshot_reply.is_some() {

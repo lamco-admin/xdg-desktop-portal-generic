@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A direct-channel frame says what the compositor said about its rows.**
+  `RawFrame` has a new field, `layout`, a `FrameLayout` with wlr-screencopy's
+  `y_invert` flag and ext-image-copy-capture's buffer transform. Both were
+  read and dropped before, so a consumer couldn't tell a bottom-up frame from
+  an upright one. The pixels are still delivered as the compositor wrote them.
+  The PipeWire output is unchanged.
+
+### Changed
+
+- `RawFrame` has a new public field, so code that builds one field by field
+  needs `layout` (or `..Default::default()`).
+
 ## [2.0.4] - 2026-11-30
 
 ### Fixed
