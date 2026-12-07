@@ -169,6 +169,19 @@ pub struct ActiveExtCapture {
     output_mode: Option<(u32, u32)>,
 }
 
+impl ActiveExtCapture {
+    /// Whether only pacing holds this capture's next frame back. A session
+    /// still waiting for its buffer constraints, a new one or one restarted for
+    /// a mode change, gets its first frame from `on_session_done` once they're
+    /// in; a frame asked for before then would have no buffer to go into.
+    fn held_back_by_pacing(&self) -> bool {
+        !self.stopped
+            && self.constraints.done
+            && self.pending_frame.is_none()
+            && self.screenshot_reply.is_none()
+    }
+}
+
 /// Whether an output's newly announced mode means its captures must restart:
 /// only when a mode was known and it differs. The first announcement is a
 /// baseline. Compared with the last announced mode and never with the buffer
@@ -919,12 +932,7 @@ impl ExtCaptureState {
         let due: Vec<u32> = self
             .captures
             .iter()
-            .filter(|(_, c)| {
-                !c.stopped
-                    && c.pending_frame.is_none()
-                    && c.screenshot_reply.is_none()
-                    && now >= c.next_request_due
-            })
+            .filter(|(_, c)| c.held_back_by_pacing() && now >= c.next_request_due)
             .map(|(&id, _)| id)
             .collect();
         for node_id in due {
@@ -941,7 +949,7 @@ impl ExtCaptureState {
         }
         self.captures
             .values()
-            .filter(|c| !c.stopped && c.pending_frame.is_none() && c.screenshot_reply.is_none())
+            .filter(|c| c.held_back_by_pacing())
             .map(|c| c.next_request_due)
             .min()
     }
@@ -950,6 +958,61 @@ impl ExtCaptureState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A capture whose session has just started, or restarted, on a
+    /// connection that nothing answers: no constraints yet, its next request
+    /// due now.
+    fn awaiting_constraints(connection: &wayland_client::Connection) -> ActiveExtCapture {
+        use wayland_client::Proxy;
+
+        let backend = || connection.backend().downgrade();
+        ActiveExtCapture {
+            output: WlOutput::inert(backend()),
+            output_global_name: 42,
+            node_id: 9,
+            source: ExtImageCaptureSourceV1::inert(backend()),
+            session: ExtImageCopyCaptureSessionV1::inert(backend()),
+            constraints: BufferConstraints::default(),
+            shm_buffer: None,
+            pending_frame: None,
+            pending_damage: Vec::new(),
+            pending_claim: OrientationClaim::Unknown,
+            stopped: false,
+            screenshot_reply: None,
+            created_at: Instant::now(),
+            timeout_reported: false,
+            capture_started: None,
+            next_request_due: Instant::now(),
+            paint_cursors: false,
+            output_mode: None,
+        }
+    }
+
+    #[test]
+    fn pacing_asks_for_no_frame_before_the_session_has_its_constraints() {
+        let (socket, _far_end) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let connection = wayland_client::Connection::from_socket(socket).expect("connection");
+        let queue = connection.new_event_queue::<WaylandState>();
+        let mut state = ExtCaptureState::default();
+        state.set_min_frame_interval(Duration::from_millis(1));
+        state.captures.insert(9, awaiting_constraints(&connection));
+
+        state.pump_paced_requests(&queue.handle());
+        assert!(
+            state.captures[&9].pending_frame.is_none(),
+            "a frame before the constraints would sit beside the one on_session_done makes"
+        );
+        assert_eq!(state.next_pump_wakeup(), None, "nothing to wake up for");
+
+        state
+            .captures
+            .get_mut(&9)
+            .expect("capture")
+            .constraints
+            .done = true;
+        state.pump_paced_requests(&queue.handle());
+        assert!(state.captures[&9].pending_frame.is_some());
+    }
 
     #[test]
     fn a_mode_change_restarts_only_after_a_baseline() {
