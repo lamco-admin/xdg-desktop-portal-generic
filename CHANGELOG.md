@@ -37,6 +37,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   this crate can't build a `RawFrame` with a struct literal any more, with
   `..Default::default()` or without: Start from `RawFrame::default()` and set
   the fields. Reading its fields is unaffected.
+- **The PipeWire stream carries each frame's transform.** Every buffer has a
+  `SPA_META_VideoTransform` holding the transform the frame declares, as
+  xdg-desktop-portal-wlr writes it, so a consumer that reads it shows a
+  rotated output upright. A frame that declares nothing is sent as SPA's
+  "none". `PipeWireManager::queue_buffer` takes the transform as a new last
+  parameter, and `PipeWireCommand::QueueBuffer` has a `transform` field.
 
 ## [2.0.4] - 2026-11-30
 

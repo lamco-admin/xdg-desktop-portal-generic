@@ -31,6 +31,7 @@ use std::{
     time::Duration,
 };
 
+use lamco_frame_orientation::FrameTransform;
 use pipewire::loop_::Timeout;
 pub use stream::StreamConfig;
 use tokio::sync::oneshot;
@@ -80,6 +81,9 @@ pub enum PipeWireCommand {
         stride: u32,
         /// Pixel format (SPA format enum value).
         format: u32,
+        /// The transform the frame declares, written into the buffer's
+        /// `SPA_META_VideoTransform`.
+        transform: FrameTransform,
     },
     /// Get a restricted PipeWire connection fd for a client.
     OpenRemote {
@@ -108,6 +112,7 @@ impl std::fmt::Debug for PipeWireCommand {
                 height,
                 stride,
                 format,
+                transform,
                 ..
             } => f
                 .debug_struct("QueueBuffer")
@@ -116,6 +121,7 @@ impl std::fmt::Debug for PipeWireCommand {
                 .field("height", height)
                 .field("stride", stride)
                 .field("format", format)
+                .field("transform", transform)
                 .finish(),
             Self::OpenRemote { .. } => f.debug_struct("OpenRemote").finish(),
             Self::Shutdown => write!(f, "Shutdown"),
@@ -323,10 +329,11 @@ impl PipeWireManager {
                         height,
                         stride,
                         format,
+                        transform,
                     } => {
                         if let Some(pw_stream) = streams.get_mut(&node_id) {
-                            if let Err(e) =
-                                pw_stream.queue_frame(&data, width, height, stride, format)
+                            if let Err(e) = pw_stream
+                                .queue_frame(&data, width, height, stride, format, transform)
                             {
                                 tracing::warn!(
                                     node_id = node_id,
@@ -452,6 +459,16 @@ impl PipeWireManager {
     }
 
     /// Queue a frame buffer into a stream (fire-and-forget).
+    ///
+    /// `transform` is the transform the frame declares (see
+    /// [`crate::RawFrame::claim`]), written into the buffer's
+    /// `SPA_META_VideoTransform` as xdg-desktop-portal-wlr writes it. A frame
+    /// that declares nothing is queued with `FrameTransform::Upright`, SPA's
+    /// "none", since the meta has no value for unknown.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one parameter per field of the QueueBuffer command it sends"
+    )]
     pub fn queue_buffer(
         &self,
         node_id: u32,
@@ -460,6 +477,7 @@ impl PipeWireManager {
         height: u32,
         stride: u32,
         format: u32,
+        transform: FrameTransform,
     ) {
         let _ = self.command_tx.send(PipeWireCommand::QueueBuffer {
             node_id,
@@ -468,6 +486,7 @@ impl PipeWireManager {
             height,
             stride,
             format,
+            transform,
         });
     }
 

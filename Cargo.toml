@@ -127,6 +127,8 @@ uinput = ["dep:evdev"]
 
 [dev-dependencies]
 tempfile = "3.8"
+# MetaVideoTransform, for reading back what the PipeWire stream writes
+libspa = { version = "0.10", features = ["v0_3_62"] }
 
 [profile.release]
 opt-level = 3
