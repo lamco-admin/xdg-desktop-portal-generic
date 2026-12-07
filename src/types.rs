@@ -196,15 +196,26 @@ pub struct InputCaptureZone {
     pub y: i32,
 }
 
-/// One damaged (changed) rectangle within a captured frame, in buffer-local
-/// pixel coordinates -- from `ext_image_copy_capture_frame_v1.damage`.
+/// One damaged (changed) rectangle within a captured frame, in the buffer's
+/// pixel coordinates: from the top left of the buffer as the compositor wrote
+/// it, the first row in memory being row 0.
+///
+/// Those are the coordinates of the picture as the frame's
+/// [`claim`](crate::wayland::screencopy::RawFrame::claim) declares it, before
+/// any transform the claim names is applied. This crate applies none and
+/// passes each rectangle on as the compositor sent it, so a consumer that
+/// turns or flips the pixels to undo the claim moves the damage with them.
+///
+/// ext-image-copy-capture states these coordinates for its `damage` event
+/// ("These coordinates originate in the upper left corner of the buffer").
+/// wlr-screencopy's `damage` event doesn't state its coordinates, and this
+/// crate assumes the same buffer coordinates for it. How a compositor reports
+/// that damage for a frame with `y_invert` set, or on a rotated output, is
+/// untested.
 ///
 /// An empty damage list on [`crate::wayland::screencopy::RawFrame`] means
-/// "treat the whole frame as damaged": the `wlr-screencopy` capture path
-/// never receives per-region damage at all (only the `copy_with_damage`
-/// request variant emits it, and this crate always uses plain `copy`), and
-/// even on the `ext-image-copy-capture` path a compliant compositor's first
-/// frame in a session always carries full damage anyway.
+/// "treat the whole frame as damaged"; its `damage_regions` field lists when
+/// that happens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DamageRect {
     /// X coordinate of the damaged region's top-left corner.

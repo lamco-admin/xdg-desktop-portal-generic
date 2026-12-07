@@ -357,6 +357,10 @@ pub struct RawFrame {
     /// (protocol version 1, or `copy_with_damage` turned off), and a frame
     /// whose damage came as more rectangles than are worth tracking.
     /// Populated on the `ext-image-copy-capture` path too, see `ext_capture.rs`.
+    ///
+    /// Each rectangle is in the buffer's coordinates, as the compositor sent
+    /// it: the picture as `claim` declares it, before any transform `claim`
+    /// names. See [`DamageRect`] for what that assumes on this path.
     pub damage_regions: Vec<DamageRect>,
     /// What the compositor said about `data`'s rows, in the types
     /// lamco-pipewire's frames use, or `Unknown` when it said nothing.

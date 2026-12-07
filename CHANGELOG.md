@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tell a bottom-up frame from an upright one. The pixels and the damage
   rectangles are still delivered as the compositor wrote them, and the
   PipeWire output is unchanged.
+- **The damage rectangles' coordinates are stated.** `DamageRect` and
+  `RawFrame::damage_regions` now say that a rectangle is in the buffer's
+  coordinates, the picture as `claim` declares it, so a consumer that undoes
+  the claim's transform moves the damage with the pixels. ext-image-copy-capture
+  states those coordinates; for wlr-screencopy they're assumed, and a frame
+  with `y_invert` or on a rotated output is untested.
 
 ### Changed
 
