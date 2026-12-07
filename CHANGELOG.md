@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-07
+
+### Breaking
+
+- **`RawFrame` has a new public field, `claim`, and is `#[non_exhaustive]`.**
+  Code outside this crate can't build a `RawFrame` with a struct literal any
+  more, with `..Default::default()` or without. Marking it non-exhaustive in
+  this release means the next field it gains can come in a minor release.
+- **`PipeWireManager::queue_buffer` takes the frame's transform** as a new
+  last parameter, as does `pipewire::stream::PipeWireVideoStream::queue_frame`,
+  and `PipeWireCommand::QueueBuffer` has a `transform` field.
+- **A new dependency, lamco-frame-orientation 0.1.** `RawFrame::claim` is
+  its `OrientationClaim`, which this crate re-exports with `FrameTransform`
+  and `Basis`.
+
+### Upgrading from 2.x
+
+- A consumer that only reads `RawFrame`'s fields, as lamco-rdp-server's
+  embedded portal does, needs nothing but the new version.
+- Code that builds a `RawFrame` itself, in a test for example, starts from
+  `RawFrame::default()` and sets the fields it needs.
+- Code that names `OrientationClaim` or `FrameTransform` takes them from
+  this crate's root, or from lamco-frame-orientation 0.1 directly.
+- Code that calls `PipeWireManager::queue_buffer` or
+  `PipeWireVideoStream::queue_frame` passes the frame's transform,
+  `FrameTransform::Upright` for a frame with none.
+
+### Fixed
+
+- **The picture no longer stays at the old size for up to a minute after an
+  output's mode changes.** Hyprland sends an ext-image-copy-capture session no
+  new buffer constraints when the output's mode changes, and keeps the frame
+  it already has waiting for damage that a mode change doesn't produce. After
+  a remote client resized the desktop from 1280x800 to 1920x1080, the first
+  frame at the new size came 51 s later, when something on screen moved. A
+  capture now restarts when its output announces a different mode: An
+  ext-image-copy-capture session is replaced by a new one, which the
+  compositor must answer with the current constraints, and a pending
+  wlr-screencopy frame is dropped and asked for again at the new size.
+
 ### Added
 
 - **A direct-channel frame says what the compositor said about its rows.**
@@ -23,6 +63,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output's picture sideways, as on sway at each of its four rotations. The
   pixels and the damage rectangles are still delivered as the compositor wrote
   them.
+- **The PipeWire stream carries each frame's transform.** A consumer that
+  asks for `SPA_META_VideoTransform` gets, in every buffer, the transform the
+  frame declares, as xdg-desktop-portal-wlr writes it, so a consumer that
+  applies it, OBS for one, can show a rotated output upright. A frame that
+  declares nothing is sent as SPA's "none".
 - **The damage rectangles' coordinates are stated.** `DamageRect` and
   `RawFrame::damage_regions` now say that a rectangle is in the buffer's
   coordinates, the picture as `claim` declares it, so a consumer that undoes
@@ -33,20 +78,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lamco-pipewire does: `Basis`, `FrameTransform` and `OrientationClaim`, so a
   consumer can read a frame's `claim` without depending on
   lamco-frame-orientation itself.
-
-### Changed
-
-- `RawFrame` has a new public field, `claim`, and is `#[non_exhaustive]`, so
-  the next field it gains doesn't need another major version. Code outside
-  this crate can't build a `RawFrame` with a struct literal any more, with
-  `..Default::default()` or without: Start from `RawFrame::default()` and set
-  the fields. Reading its fields is unaffected.
-- **The PipeWire stream carries each frame's transform.** Every buffer has a
-  `SPA_META_VideoTransform` holding the transform the frame declares, as
-  xdg-desktop-portal-wlr writes it, so a consumer that reads it shows a
-  rotated output upright. A frame that declares nothing is sent as SPA's
-  "none". `PipeWireManager::queue_buffer` takes the transform as a new last
-  parameter, and `PipeWireCommand::QueueBuffer` has a `transform` field.
 
 ## [2.0.4] - 2026-11-30
 

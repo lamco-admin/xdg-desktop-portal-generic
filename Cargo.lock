@@ -442,6 +442,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lamco-frame-orientation"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3df9ce7cdf2c4f68199dc18dec0c9e08645077a58f535f412e4787e3d732ec3c"
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1385,13 +1391,14 @@ dependencies = [
 
 [[package]]
 name = "xdg-desktop-portal-generic"
-version = "2.0.4"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "enumflags2",
  "evdev",
  "futures",
  "lamco-data-control",
+ "lamco-frame-orientation",
  "libc",
  "libspa",
  "nix 0.32.0",
