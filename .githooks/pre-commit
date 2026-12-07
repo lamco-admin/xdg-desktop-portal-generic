@@ -4,14 +4,15 @@ set -e
 echo "pre-commit: checking format..."
 rustup run nightly cargo fmt --check
 
-# A stale advisory ignore fails the commit that brings it in (decision 24,
-# 2026-12-06). Only the lock and deny.toml can make one stale from this side.
-# The advisories check also fails on any new advisory, which is the release
-# gate's business, so only the stale-ignore diagnostics stop the commit:
-# advisory-not-detected, advisory-withdrawn (cargo-deny 0.22 on) and
-# unknown-advisory.
+# An advisory ignore that matches nothing (decision 24, 2026-12-06) or whose
+# advisory now has a fix the dependents' requirements allow (decision 44,
+# 2026-12-07) fails the commit that stages the lock or deny.toml. The
+# advisories check also fails on any new advisory, which is the release
+# gate's business, so only these diagnostics stop the commit:
+# advisory-not-detected, advisory-withdrawn, unknown-advisory and patched.
+# This needs cargo-deny 0.22.1 or later.
 if git diff --cached --name-only --no-renames | grep -qx -e Cargo.lock -e deny.toml; then
-    echo "pre-commit: checking that every advisory ignore matches the lock..."
+    echo "pre-commit: checking the advisory ignores against the lock..."
     deny_log=$(mktemp)
     trap 'rm -f "$deny_log"' EXIT
     cargo deny --format json check advisories >/dev/null 2>"$deny_log" || true
@@ -21,10 +22,11 @@ if git diff --cached --name-only --no-renames | grep -qx -e Cargo.lock -e deny.t
         exit 1
     fi
     stale=$(jq -r 'select(.type == "diagnostic") | .fields
-        | select(.code == "advisory-not-detected" or .code == "advisory-withdrawn" or .code == "unknown-advisory")
+        | select(.code == "advisory-not-detected" or .code == "advisory-withdrawn"
+            or .code == "unknown-advisory" or .code == "patched")
         | "  \(.labels[0].span // "an ignore"): \(.message) (\(.code))"' "$deny_log")
     if [ -n "$stale" ]; then
-        echo "pre-commit: deny.toml ignores an advisory that matches nothing in Cargo.lock:" >&2
+        echo "pre-commit: deny.toml ignores an advisory that matches nothing or now has a fix:" >&2
         echo "$stale" >&2
         exit 1
     fi

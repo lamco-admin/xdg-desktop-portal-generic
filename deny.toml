@@ -5,6 +5,10 @@ ignore = []
 # An ignore that matches nothing in the graph fails the check instead of
 # warning, so a stale one can't outlive its advisory as a line nobody reads.
 unused-ignored-advisory = "deny"
+# An ignore whose advisory has a fix our dependents' version requirements allow
+# fails too, so the ignore goes as soon as the fix can be taken. cargo-deny
+# 0.22.1 added the setting; older releases reject this file.
+patched = "deny"
 
 [licenses]
 allow = [
