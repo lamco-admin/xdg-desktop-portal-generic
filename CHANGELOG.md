@@ -12,14 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A direct-channel frame says what the compositor said about its rows.**
   `RawFrame` has a new field, `claim`, an `OrientationClaim` from the new
   dependency lamco-frame-orientation 0.1, the types lamco-pipewire's frames
-  use. A wlr-screencopy frame declares `VerticalFlip` when its `flags` event
-  has `y_invert` and `Upright` when it doesn't; the output's own transform
-  isn't included. An ext-image-copy-capture frame declares the transform its
-  `transform` event sent. A frame the compositor said nothing about is
-  `Unknown`. Both events were read and dropped before, so a consumer couldn't
-  tell a bottom-up frame from an upright one. The pixels and the damage
-  rectangles are still delivered as the compositor wrote them, and the
-  PipeWire output is unchanged.
+  use: The transform that was applied to the upright picture to give the
+  buffer, which a consumer undoes with its inverse. A wlr-screencopy frame
+  declares its output's `wl_output` transform, followed by a vertical flip
+  when its `flags` event has `y_invert`, and follows the output when its
+  transform changes. An ext-image-copy-capture frame declares the transform
+  its `transform` event sent. A frame the compositor said nothing about is
+  `Unknown`. Before, the flag and the transform event were dropped and a
+  rotated output's transform wasn't passed on, so a consumer showed a rotated
+  output's picture sideways, as on sway at each of its four rotations. The
+  pixels and the damage rectangles are still delivered as the compositor wrote
+  them.
 - **The damage rectangles' coordinates are stated.** `DamageRect` and
   `RawFrame::damage_regions` now say that a rectangle is in the buffer's
   coordinates, the picture as `claim` declares it, so a consumer that undoes

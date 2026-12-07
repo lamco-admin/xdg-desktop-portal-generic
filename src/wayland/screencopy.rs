@@ -309,15 +309,24 @@ pub(crate) fn frame_transform(transform: WEnum<wl_output::Transform>) -> Option<
     FrameTransform::from_wl_code(u32::from(transform))
 }
 
-/// What a wlr-screencopy frame's `flags` event says about its rows: `y_invert`
-/// as a vertical flip, and upright rows without it. The output's `wl_output`
-/// transform isn't part of the claim.
-fn screencopy_claim(y_inverted: bool) -> OrientationClaim {
-    OrientationClaim::Declared(if y_inverted {
-        FrameTransform::VerticalFlip
-    } else {
-        FrameTransform::Upright
-    })
+/// What a wlr-screencopy frame says about its rows.
+///
+/// The buffer holds the output's picture with the output's `wl_output`
+/// transform applied, as the compositor scans it out, and `y_invert` says its
+/// rows were then stored bottom-up: the output's transform followed by a
+/// vertical flip. Sway measured this way at all four rotations, and
+/// xdg-desktop-portal-wlr declares the same transform for the same buffers.
+/// While the output's transform isn't known, neither is the layout.
+fn screencopy_claim(
+    output_transform: Option<FrameTransform>,
+    y_inverted: bool,
+) -> OrientationClaim {
+    match output_transform {
+        Some(output_transform) => {
+            OrientationClaim::Declared(output_transform.with_vertical_flip(y_inverted))
+        }
+        None => OrientationClaim::Unknown,
+    }
 }
 
 /// Raw frame data sent through the direct frame channel.
@@ -363,13 +372,15 @@ pub struct RawFrame {
     /// names. See [`DamageRect`] for what that assumes on this path.
     pub damage_regions: Vec<DamageRect>,
     /// What the compositor said about `data`'s rows, in the types
-    /// lamco-pipewire's frames use, or `Unknown` when it said nothing.
+    /// lamco-pipewire's frames use: `Declared` with the transform that was
+    /// applied to the upright picture to give `data`, whose inverse makes it
+    /// upright again, or `Unknown` when it said nothing.
     ///
-    /// A wlr-screencopy frame declares `VerticalFlip` when its `flags` event
-    /// has `y_invert` and `Upright` when it doesn't; its output's `wl_output`
-    /// transform isn't included. An ext-image-copy-capture frame declares the
-    /// `FrameTransform` with the number its `transform` event sent. Nothing is
-    /// applied to `data` or to `damage_regions`.
+    /// A wlr-screencopy frame declares its output's `wl_output` transform,
+    /// followed by a vertical flip when its `flags` event has `y_invert`. An
+    /// ext-image-copy-capture frame declares the `FrameTransform` with the
+    /// number its `transform` event sent. Nothing is applied to `data` or to
+    /// `damage_regions`.
     pub claim: OrientationClaim,
 }
 
@@ -434,6 +445,10 @@ pub struct ScreencopyState {
     /// Plain `copy()` for every frame, never `copy_with_damage()`. Off by
     /// default, see [`ScreencopyState::set_copy_with_damage`].
     plain_copy_only: bool,
+    /// Each output's transform as its latest `wl_output.geometry` stated it,
+    /// keyed by global name. A wlr-screencopy frame's rows are laid out by it,
+    /// and the frame's own events don't repeat it. Absent while unknown.
+    output_transforms: HashMap<u32, FrameTransform>,
 }
 
 /// More damage rectangles than this for one frame are reported as the whole
@@ -786,7 +801,29 @@ impl ScreencopyState {
     /// frame being copied, sent once before `ready`.
     pub fn on_frame_flags(&mut self, node_id: u32, y_inverted: bool) {
         if let Some(capture) = self.captures.get_mut(&node_id) {
-            capture.pending_claim = screencopy_claim(y_inverted);
+            let output_transform = self
+                .output_transforms
+                .get(&capture.output_global_name)
+                .copied();
+            capture.pending_claim = screencopy_claim(output_transform, y_inverted);
+        }
+    }
+
+    /// The output `output_global_name` stated its transform (a
+    /// `wl_output.geometry`, sent again whenever the output changes). `None`
+    /// is a value outside the eight, which leaves the transform unknown.
+    pub(crate) fn note_output_transform(
+        &mut self,
+        output_global_name: u32,
+        transform: Option<FrameTransform>,
+    ) {
+        match transform {
+            Some(transform) => {
+                self.output_transforms.insert(output_global_name, transform);
+            }
+            None => {
+                self.output_transforms.remove(&output_global_name);
+            }
         }
     }
 
@@ -1051,15 +1088,160 @@ mod tests {
         assert!(!y_inverted(WEnum::Unknown(0b10)));
     }
 
+    /// A picture whose every pixel is a different number, so that where each one
+    /// went can be read back.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Picture {
+        width: usize,
+        height: usize,
+        pixels: Vec<usize>,
+    }
+
+    impl Picture {
+        fn numbered(width: usize, height: usize) -> Self {
+            Self::from_fn(width, height, |x, y| y * width + x)
+        }
+
+        fn from_fn(width: usize, height: usize, pixel: impl Fn(usize, usize) -> usize) -> Self {
+            let pixels = (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .map(|(x, y)| pixel(x, y))
+                .collect();
+            Self {
+                width,
+                height,
+                pixels,
+            }
+        }
+
+        fn at(&self, x: usize, y: usize) -> usize {
+            self.pixels[y * self.width + x]
+        }
+
+        fn mirrored(&self) -> Self {
+            Self::from_fn(self.width, self.height, |x, y| {
+                self.at(self.width - 1 - x, y)
+            })
+        }
+
+        /// A quarter turn counter-clockwise: the right-hand column becomes the top row.
+        fn turned(&self) -> Self {
+            Self::from_fn(self.height, self.width, |x, y| {
+                self.at(self.width - 1 - y, x)
+            })
+        }
+
+        fn rows_reversed(&self) -> Self {
+            Self::from_fn(self.width, self.height, |x, y| {
+                self.at(x, self.height - 1 - y)
+            })
+        }
+
+        /// The picture with a `wl_output.transform` value applied as wayland.xml
+        /// defines it: a flip around the vertical axis for the flipped values,
+        /// then quarter turns counter-clockwise.
+        fn transformed(&self, wl_code: u32) -> Self {
+            let flipped = if wl_code & 4 == 0 {
+                self.clone()
+            } else {
+                self.mirrored()
+            };
+            (0..wl_code & 3).fold(flipped, |picture, _| picture.turned())
+        }
+    }
+
     #[test]
-    fn the_flags_event_declares_the_row_order() {
+    fn a_frame_declares_what_was_done_to_its_buffer_at_every_output_transform() {
+        let upright = Picture::numbered(5, 3);
+        for wl_code in 0..8 {
+            let output_transform = frame_transform(WEnum::from(wl_code));
+            for y_inverted in [false, true] {
+                // What the compositor hands over: the output's picture as it's
+                // scanned out, its rows stored bottom-up when y_invert is set.
+                let scanned_out = upright.transformed(wl_code);
+                let buffer = if y_inverted {
+                    scanned_out.rows_reversed()
+                } else {
+                    scanned_out
+                };
+                let OrientationClaim::Declared(declared) =
+                    screencopy_claim(output_transform, y_inverted)
+                else {
+                    panic!("output transform {wl_code} declares nothing");
+                };
+                assert_eq!(
+                    upright.transformed(declared.wl_code()),
+                    buffer,
+                    "output transform {wl_code}, y_invert {y_inverted}"
+                );
+            }
+        }
+        assert_eq!(screencopy_claim(None, true), OrientationClaim::Unknown);
+    }
+
+    /// A capture of a fake output, on a connection that nothing answers.
+    fn capture_of(
+        connection: &wayland_client::Connection,
+        output_global_name: u32,
+    ) -> ActiveCapture {
+        use wayland_client::Proxy;
+
+        ActiveCapture {
+            output: WlOutput::inert(connection.backend().downgrade()),
+            output_global_name,
+            node_id: 9,
+            cursor_overlay: false,
+            shm_buffer: None,
+            pending_frame: None,
+            capture_started: None,
+            pending_format: None,
+            buffer_done_received: false,
+            copy_sent: false,
+            screenshot_reply: None,
+            next_request_due: Instant::now(),
+            frames_delivered: 0,
+            damage_requested: false,
+            pending_damage: Vec::new(),
+            pending_claim: OrientationClaim::Unknown,
+            output_mode: None,
+        }
+    }
+
+    #[test]
+    fn a_capture_follows_its_outputs_transform_as_it_changes() {
+        let (socket, _far_end) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let connection = wayland_client::Connection::from_socket(socket).expect("connection");
+        let mut state = ScreencopyState::default();
+        state.captures.insert(9, capture_of(&connection, 42));
+        let claim = |state: &ScreencopyState| state.captures[&9].pending_claim;
+
+        state.on_frame_flags(9, false);
         assert_eq!(
-            screencopy_claim(true),
-            OrientationClaim::Declared(FrameTransform::VerticalFlip)
+            claim(&state),
+            OrientationClaim::Unknown,
+            "before any geometry"
         );
+
+        for wl_code in 0..8 {
+            state.note_output_transform(42, frame_transform(WEnum::from(wl_code)));
+            state.note_output_transform(43, Some(FrameTransform::Turned90));
+            for y_inverted in [false, true] {
+                state.on_frame_flags(9, y_inverted);
+                let output_transform = FrameTransform::from_wl_code(wl_code).expect("one of eight");
+                assert_eq!(
+                    claim(&state),
+                    OrientationClaim::Declared(output_transform.with_vertical_flip(y_inverted)),
+                    "output transform {wl_code}, y_invert {y_inverted}"
+                );
+            }
+        }
+
+        state.note_output_transform(42, frame_transform(WEnum::Unknown(8)));
+        state.on_frame_flags(9, false);
         assert_eq!(
-            screencopy_claim(false),
-            OrientationClaim::Declared(FrameTransform::Upright)
+            claim(&state),
+            OrientationClaim::Unknown,
+            "after a value outside the eight"
         );
     }
 

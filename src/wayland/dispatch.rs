@@ -521,6 +521,8 @@ impl Dispatch<WlOutput, Arc<Mutex<OutputInfo>>> for WaylandState {
         use wayland_client::protocol::wl_output::Event;
         // The output's mode as of a `done`, handed to the captures below once the lock is released.
         let mut announced = None;
+        // The output's transform from a `geometry`, handed to the screencopy captures the same way.
+        let mut stated_transform = None;
         if let Ok(mut info) = data.lock() {
             match event {
                 Event::Geometry {
@@ -528,8 +530,13 @@ impl Dispatch<WlOutput, Arc<Mutex<OutputInfo>>> for WaylandState {
                     y,
                     physical_width,
                     physical_height,
+                    transform,
                     ..
                 } => {
+                    stated_transform = Some((
+                        info.global_name,
+                        super::screencopy::frame_transform(transform),
+                    ));
                     // wlroots and other modern compositors report (0, 0) here
                     // unconditionally regardless of real layout -- legacy
                     // wl_output.geometry was never extended for multi-monitor
@@ -586,6 +593,13 @@ impl Dispatch<WlOutput, Arc<Mutex<OutputInfo>>> for WaylandState {
                 }
                 _ => {}
             }
+        }
+        // A wlr-screencopy frame's rows are laid out by its output's transform, which its own events
+        // don't state, so each frame's claim reads the transform the output last gave.
+        if let Some((global_name, transform)) = stated_transform {
+            state
+                .screencopy
+                .note_output_transform(global_name, transform);
         }
         // A mode change doesn't always reach a capture on its own: Hyprland neither sends an
         // ext-image-copy-capture session its new constraints nor ends the frame waiting for damage
