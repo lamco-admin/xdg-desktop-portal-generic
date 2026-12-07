@@ -29,10 +29,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use lamco_frame_orientation::{FrameTransform, OrientationClaim};
 use wayland_client::{
     QueueHandle,
     protocol::{
-        wl_output::{self, WlOutput},
+        wl_output::WlOutput,
         wl_shm::{self, WlShm},
     },
 };
@@ -50,7 +51,7 @@ use wayland_protocols::ext::{
 
 use super::{
     dispatch::WaylandState,
-    screencopy::{BufferFormatInfo, FrameLayout, ShmFrameBuffer},
+    screencopy::{BufferFormatInfo, ShmFrameBuffer},
 };
 use crate::{pipewire::PipeWireManager, types::DamageRect, wayland::ScreenshotData};
 
@@ -142,8 +143,9 @@ pub struct ActiveExtCapture {
     /// frame's `capture()` request, applied (and cleared) on `ready`. A
     /// frame can carry multiple `damage` events before `ready`, per spec.
     pub pending_damage: Vec<DamageRect>,
-    /// The current frame's `transform` event, kept until `ready`.
-    pending_layout: FrameLayout,
+    /// What the current frame's `transform` event says about its rows, kept
+    /// until `ready`.
+    pending_claim: OrientationClaim,
     /// Whether the session has been stopped by the compositor.
     pub stopped: bool,
     /// If set, this is a one-shot screenshot capture.
@@ -281,7 +283,7 @@ impl ExtCaptureState {
             shm_buffer: None,
             pending_frame: None,
             pending_damage: Vec::new(),
-            pending_layout: FrameLayout::default(),
+            pending_claim: OrientationClaim::Unknown,
             stopped: false,
             screenshot_reply: None,
             created_at: Instant::now(),
@@ -366,7 +368,7 @@ impl ExtCaptureState {
             frame.destroy();
         }
         capture.pending_damage.clear();
-        capture.pending_layout = FrameLayout::default();
+        capture.pending_claim = OrientationClaim::Unknown;
         capture.session.destroy();
         capture.source.destroy();
         let options = if capture.paint_cursors {
@@ -425,7 +427,7 @@ impl ExtCaptureState {
             shm_buffer: None,
             pending_frame: None,
             pending_damage: Vec::new(),
-            pending_layout: FrameLayout::default(),
+            pending_claim: OrientationClaim::Unknown,
             stopped: false,
             screenshot_reply: Some(reply),
             created_at: Instant::now(),
@@ -625,7 +627,7 @@ impl ExtCaptureState {
             .and_then(|c| c.capture_started)
             .map(|start| start.elapsed());
 
-        let (data, width, height, stride, format_raw, is_screenshot, damage_regions, layout) = {
+        let (data, width, height, stride, format_raw, is_screenshot, damage_regions, claim) = {
             let Some(capture) = self.captures.get_mut(&node_id) else {
                 return;
             };
@@ -650,7 +652,7 @@ impl ExtCaptureState {
             let format_raw = buf.format.format_raw;
             let is_screenshot = capture.screenshot_reply.is_some();
             let damage_regions = std::mem::take(&mut capture.pending_damage);
-            let layout = std::mem::take(&mut capture.pending_layout);
+            let claim = std::mem::replace(&mut capture.pending_claim, OrientationClaim::Unknown);
 
             (
                 data,
@@ -660,7 +662,7 @@ impl ExtCaptureState {
                 format_raw,
                 is_screenshot,
                 damage_regions,
-                layout,
+                claim,
             )
         };
 
@@ -706,7 +708,7 @@ impl ExtCaptureState {
                     stride,
                     format_raw,
                     damage_regions,
-                    layout,
+                    claim,
                 };
                 if tx.send(frame).is_err() {
                     tracing::warn!(node_id, "ext capture: direct frame channel closed");
@@ -735,11 +737,12 @@ impl ExtCaptureState {
         }
     }
 
-    /// Handle a `transform` event from a capture frame: the transform the
-    /// compositor applied to the buffer contents, sent before `ready`.
-    pub fn on_frame_transform(&mut self, node_id: u32, transform: wl_output::Transform) {
+    /// Handle a `transform` event from a capture frame ("the transform that
+    /// the compositor has applied to the buffer contents"), sent before
+    /// `ready`. The frame declares it as it was sent.
+    pub fn on_frame_transform(&mut self, node_id: u32, transform: FrameTransform) {
         if let Some(capture) = self.captures.get_mut(&node_id) {
-            capture.pending_layout.transform = transform;
+            capture.pending_claim = OrientationClaim::Declared(transform);
         }
     }
 
@@ -755,7 +758,7 @@ impl ExtCaptureState {
             // actually read.
             capture.pending_damage.clear();
             // Nor does what it said about its rows carry over to the retry.
-            capture.pending_layout = FrameLayout::default();
+            capture.pending_claim = OrientationClaim::Unknown;
 
             // For screenshots, send error and remove
             if capture.screenshot_reply.is_some() {

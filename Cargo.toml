@@ -72,6 +72,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 lamco-data-control = { version = "1.0.0", path = "crates/lamco-data-control" }
+# What a captured frame's rows claim, in the types lamco-pipewire's frames use
+lamco-frame-orientation = "0.1.0"
 # D-Bus service implementation
 zbus = { version = "6", features = ["tokio"] }
 

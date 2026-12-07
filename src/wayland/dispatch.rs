@@ -786,7 +786,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, u32> for WaylandState {
             },
 
             zwlr_screencopy_frame_v1::Event::Flags { flags } => {
-                let y_inverted = super::screencopy::FrameLayout::y_inverted_in(flags);
+                let y_inverted = super::screencopy::y_inverted(flags);
                 tracing::trace!(node_id, y_inverted, "Screencopy frame flags received");
                 state.screencopy.on_frame_flags(node_id, y_inverted);
             }
@@ -947,19 +947,21 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, u32> for WaylandState {
         let node_id = *data;
 
         match event {
-            ext_image_copy_capture_frame_v1::Event::Transform { transform } => match transform {
-                wayland_client::WEnum::Value(transform) => {
-                    tracing::trace!(node_id, ?transform, "ext frame transform received");
-                    state.ext_capture.on_frame_transform(node_id, transform);
+            ext_image_copy_capture_frame_v1::Event::Transform { transform } => {
+                match super::screencopy::frame_transform(transform) {
+                    Some(transform) => {
+                        tracing::trace!(node_id, ?transform, "ext frame transform received");
+                        state.ext_capture.on_frame_transform(node_id, transform);
+                    }
+                    None => {
+                        tracing::warn!(
+                            node_id,
+                            value = u32::from(transform),
+                            "ext capture frame: transform value outside wl_output.transform, the frame claims nothing"
+                        );
+                    }
                 }
-                wayland_client::WEnum::Unknown(value) => {
-                    tracing::warn!(
-                        node_id,
-                        value,
-                        "ext capture frame: transform value outside wl_output.transform, reported as none"
-                    );
-                }
-            },
+            }
             ext_image_copy_capture_frame_v1::Event::Damage {
                 x,
                 y,

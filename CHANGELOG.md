@@ -10,15 +10,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **A direct-channel frame says what the compositor said about its rows.**
-  `RawFrame` has a new field, `layout`, a `FrameLayout` with wlr-screencopy's
-  `y_invert` flag and ext-image-copy-capture's buffer transform. Both were
-  read and dropped before, so a consumer couldn't tell a bottom-up frame from
-  an upright one. The pixels are still delivered as the compositor wrote them.
-  The PipeWire output is unchanged.
+  `RawFrame` has a new field, `claim`, an `OrientationClaim` from the new
+  dependency lamco-frame-orientation 0.1, the types lamco-pipewire's frames
+  use. A wlr-screencopy frame declares `VerticalFlip` when its `flags` event
+  has `y_invert` and `Upright` when it doesn't; the output's own transform
+  isn't included. An ext-image-copy-capture frame declares the transform its
+  `transform` event sent. A frame the compositor said nothing about is
+  `Unknown`. Both events were read and dropped before, so a consumer couldn't
+  tell a bottom-up frame from an upright one. The pixels and the damage
+  rectangles are still delivered as the compositor wrote them, and the
+  PipeWire output is unchanged.
 
 ### Changed
 
-- `RawFrame` has a new public field, `layout`, and is `#[non_exhaustive]`, so
+- `RawFrame` has a new public field, `claim`, and is `#[non_exhaustive]`, so
   the next field it gains doesn't need another major version. Code outside
   this crate can't build a `RawFrame` with a struct literal any more, with
   `..Default::default()` or without: Start from `RawFrame::default()` and set

@@ -103,10 +103,7 @@ pub use types::{
     KeyboardEvent, PointerBarrier, PointerEvent, ScrollAxis, SourceInfo, SourceType, StreamInfo,
     TouchEvent,
 };
-pub use wayland::{
-    globals::AvailableProtocols as WaylandProtocols,
-    screencopy::{FrameLayout, RawFrame},
-};
+pub use wayland::{globals::AvailableProtocols as WaylandProtocols, screencopy::RawFrame};
 
 /// The portal backend service.
 ///
