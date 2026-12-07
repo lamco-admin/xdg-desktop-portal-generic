@@ -331,10 +331,13 @@ impl FrameLayout {
     }
 }
 
-/// Central screencopy state, stored in WaylandState.
-#[derive(Default)]
 /// Raw frame data sent through the direct frame channel.
-#[derive(Debug, Clone)]
+///
+/// Non-exhaustive, so that a field can be added without a major release. Code
+/// outside this crate can't build one with a struct literal; it can start from
+/// `RawFrame::default()` and set the fields it needs.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct RawFrame {
     /// The real per-output identifier (PipeWire node ID convention, matching
     /// `StreamInfo::node_id`) this frame was captured from. A single shared

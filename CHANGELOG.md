@@ -18,8 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `RawFrame` has a new public field, so code that builds one field by field
-  needs `layout` (or `..Default::default()`).
+- `RawFrame` has a new public field, `layout`, and is `#[non_exhaustive]`, so
+  the next field it gains doesn't need another major version. Code outside
+  this crate can't build a `RawFrame` with a struct literal any more, with
+  `..Default::default()` or without: Start from `RawFrame::default()` and set
+  the fields. Reading its fields is unaffected.
 
 ## [2.0.4] - 2026-11-30
 
