@@ -88,7 +88,10 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
-      - run: cargo deny check
+      # cargo-deny 0.22 reports an ignore of a withdrawn advisory as
+      # advisory-withdrawn, a warning that unused-ignored-advisory doesn't
+      # raise, so it's raised here. Older releases don't know the code.
+      - run: cargo deny check --deny advisory-withdrawn
 
   package:
     runs-on: ubuntu-latest

@@ -2,6 +2,9 @@
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 ignore = []
+# An ignore that matches nothing in the graph fails the check instead of
+# warning, so a stale one can't outlive its advisory as a line nobody reads.
+unused-ignored-advisory = "deny"
 
 [licenses]
 allow = [
