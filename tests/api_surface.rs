@@ -291,3 +291,16 @@ fn stream_output_mapping_creation() {
     assert_eq!(mapping.x, 1920);
     assert_eq!(mapping.width, 2560);
 }
+
+#[test]
+fn a_frames_claim_reads_through_the_crates_own_exports() {
+    use xdg_desktop_portal_generic::{Basis, FrameTransform, OrientationClaim, RawFrame};
+
+    let frame = RawFrame::default();
+    assert_eq!(frame.claim, OrientationClaim::Unknown);
+    assert_eq!(frame.claim.basis(), Basis::Unjudged);
+    assert_eq!(
+        OrientationClaim::Declared(FrameTransform::VerticalFlip).transform(),
+        Some(FrameTransform::VerticalFlip)
+    );
+}

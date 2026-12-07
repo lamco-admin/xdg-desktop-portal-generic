@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the claim's transform moves the damage with the pixels. ext-image-copy-capture
   states those coordinates; for wlr-screencopy they're assumed, and a frame
   with `y_invert` or on a rotated output is untested.
+- **The orientation types are re-exported** from the crate root, as
+  lamco-pipewire does: `Basis`, `FrameTransform` and `OrientationClaim`, so a
+  consumer can read a frame's `claim` without depending on
+  lamco-frame-orientation itself.
 
 ### Changed
 

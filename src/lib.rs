@@ -86,6 +86,8 @@ use std::{
 };
 
 pub use error::{PortalError, Result};
+// Orientation, in the types the other capture sources and their consumers share
+pub use lamco_frame_orientation::{Basis, FrameTransform, OrientationClaim};
 // Backend traits and factories
 pub use services::capture::{CaptureBackend, CaptureDetector, CapturePreference, CaptureProtocol};
 pub use services::{
