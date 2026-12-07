@@ -1732,7 +1732,7 @@ Used by:
 - linux-raw-sys 0.12.1
 - once_cell 1.21.4
 - ordered-stream 0.2.0
-- pin-project-lite 0.2.17
+- pin-project-lite 0.2.19
 - proc-macro2 1.0.107
 - quote 1.0.47
 - reis 0.7.1
