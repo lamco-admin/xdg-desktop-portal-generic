@@ -299,7 +299,7 @@ impl Portal {
 
     /// Make a session look as if it was created (and started) a day ago.
     async fn backdate(&self, session: &str) {
-        let day_ago = std::time::SystemTime::now() - std::time::Duration::from_hours(24);
+        let day_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
         let mut manager = self.session_manager.lock().await;
         let session = manager.get_session_mut(&path(session)).unwrap();
         session.created_at = day_ago;

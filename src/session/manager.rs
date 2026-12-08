@@ -18,14 +18,14 @@ const DEFAULT_MAX_SESSIONS_PER_APP: usize = 10;
 ///
 /// The frontend keeps transient restore data only while the application
 /// runs, so this only bounds a grant nobody comes back for.
-pub const TRANSIENT_RESTORE_GRANT_LIFETIME: Duration = Duration::from_hours(24);
+pub const TRANSIENT_RESTORE_GRANT_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How long a restore grant issued for `persist_mode` 2 (persistent) lasts.
 ///
 /// Grants live in memory only, so a persistent grant also ends when the
 /// backend exits. The user is then asked again, which is the safe way to
 /// fail.
-pub const PERSISTENT_RESTORE_GRANT_LIFETIME: Duration = Duration::from_hours(30 * 24);
+pub const PERSISTENT_RESTORE_GRANT_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Most restore grants held at once; issuing past it drops the grant that
 /// would expire soonest.
@@ -898,7 +898,7 @@ mod tests {
         session.start(vec![]).unwrap();
 
         // A day old with no recorded activity: long past any idle limit.
-        let day_ago = SystemTime::now() - Duration::from_hours(24);
+        let day_ago = SystemTime::now() - Duration::from_secs(86_400);
         session.created_at = day_ago;
         session.started_at = Some(day_ago);
         session.last_activity = day_ago;
