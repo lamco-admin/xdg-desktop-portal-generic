@@ -25,6 +25,7 @@
 mod detection;
 mod eis_backend;
 mod eis_bridge;
+mod output_layout;
 #[cfg(feature = "uinput")]
 pub mod uinput_backend;
 mod wlr_backend;

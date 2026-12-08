@@ -32,7 +32,10 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
 };
 
-use super::{InputBackend, InputProtocol, WlrConfig};
+use super::{
+    InputBackend, InputProtocol, WlrConfig,
+    output_layout::{OutputLayout, OutputRect},
+};
 use crate::{
     error::{PortalError, Result},
     types::{
@@ -330,6 +333,8 @@ pub struct WlrInputBackend {
     /// Mapping from PipeWire stream node IDs to output geometry.
     /// Used for multi-monitor absolute pointer positioning.
     stream_mappings: HashMap<u32, StreamOutputMapping>,
+    /// The compositor's whole layout, where it reports one.
+    output_layout: Option<OutputLayout>,
     /// Health event sender for input metrics.
     health_tx: Option<crate::health::HealthSender>,
     /// Total events successfully forwarded.
@@ -404,6 +409,7 @@ impl WlrInputBackend {
             state,
             sessions: HashMap::new(),
             stream_mappings: HashMap::new(),
+            output_layout: OutputLayout::connect(),
             health_tx: None,
             events_forwarded: 0,
             flush_failures: 0,
@@ -583,24 +589,9 @@ impl WlrInputBackend {
         Ok(())
     }
 
-    /// Compute the total extent (bounding box) of all known outputs.
-    ///
-    /// Returns `(width, height)` covering all output regions. If no stream
-    /// mappings are set, falls back to a reasonable default.
-    ///
-    /// Origin-unaware: assumes the layout's own origin is `(0, 0)`. Correct only
-    /// when no output has a negative `x`/`y`. Kept for callers that only need a
-    /// size, not a placement; [`Self::layout_bounds`] is origin-aware and should
-    /// be preferred for anything that also needs to place a point within the
-    /// layout (e.g. EIS region offsets).
-    fn compute_total_extent(&self) -> (u32, u32) {
-        let (_, _, width, height) = Self::layout_bounds(&self.stream_mappings);
-        (width, height)
-    }
-
     /// Compute the layout's bounding box: the smallest rectangle containing every
-    /// known output, in the same compositor-global coordinate space `stream_mappings`
-    /// entries use.
+    /// output of the compositor's layout, shared or not, in the compositor-global
+    /// coordinate space `stream_mappings` positions use.
     ///
     /// Returns `(origin_x, origin_y, width, height)`. `origin_x`/`origin_y` are the
     /// top-left corner of that box — negative when an output sits left of or above
@@ -610,8 +601,17 @@ impl WlrInputBackend {
     /// space, which is what EIS region offsets need (`ei_device.region`'s offsets are
     /// unsigned, so a negative compositor-global coordinate could not be advertised
     /// directly). Falls back to `(0, 0, 1920, 1080)` when no mappings are set.
-    fn layout_bounds(mappings: &HashMap<u32, StreamOutputMapping>) -> (i32, i32, u32, u32) {
-        if mappings.is_empty() {
+    fn layout_bounds(
+        mappings: &HashMap<u32, StreamOutputMapping>,
+        outputs: &[OutputRect],
+    ) -> (i32, i32, u32, u32) {
+        // Without a reported layout the shared outputs are all there is to go on.
+        let rects: Vec<OutputRect> = if outputs.is_empty() {
+            mappings.values().map(Self::mapping_rect).collect()
+        } else {
+            outputs.to_vec()
+        };
+        if rects.is_empty() {
             return (0, 0, 1920, 1080); // Reasonable default for single-monitor
         }
 
@@ -620,16 +620,43 @@ impl WlrInputBackend {
         let mut max_x = i32::MIN;
         let mut max_y = i32::MIN;
 
-        for mapping in mappings.values() {
-            min_x = min_x.min(mapping.x);
-            min_y = min_y.min(mapping.y);
-            max_x = max_x.max(mapping.x + mapping.width as i32);
-            max_y = max_y.max(mapping.y + mapping.height as i32);
+        for rect in &rects {
+            min_x = min_x.min(rect.x);
+            min_y = min_y.min(rect.y);
+            max_x = max_x.max(rect.x + rect.width as i32);
+            max_y = max_y.max(rect.y + rect.height as i32);
         }
 
         let width = (max_x - min_x).max(1) as u32;
         let height = (max_y - min_y).max(1) as u32;
         (min_x, min_y, width, height)
+    }
+
+    fn mapping_rect(mapping: &StreamOutputMapping) -> OutputRect {
+        OutputRect {
+            x: mapping.x,
+            y: mapping.y,
+            width: mapping.width,
+            height: mapping.height,
+        }
+    }
+
+    /// Where a stream's output sits in logical coordinates. The mapping names the output
+    /// by its position; its size is the stream's pixel size, which the layout's logical
+    /// size replaces.
+    fn shown_rect(mapping: &StreamOutputMapping, outputs: &[OutputRect]) -> OutputRect {
+        outputs
+            .iter()
+            .find(|o| (o.x, o.y) == (mapping.x, mapping.y))
+            .copied()
+            .unwrap_or_else(|| Self::mapping_rect(mapping))
+    }
+
+    fn outputs(&self) -> Vec<OutputRect> {
+        self.output_layout
+            .as_ref()
+            .map(OutputLayout::rects)
+            .unwrap_or_default()
     }
 
     /// Per-output EIS regions for the layout's `PointerAbsolute` device: one region
@@ -644,14 +671,17 @@ impl WlrInputBackend {
     /// to a single region covering `layout_bounds`' own default extent (no
     /// `mapping_id`, since there is no real stream to correlate it with yet).
     pub(crate) fn pointer_regions(&self) -> Vec<PointerRegion> {
-        Self::compute_pointer_regions(&self.stream_mappings)
+        Self::compute_pointer_regions(&self.stream_mappings, &self.outputs())
     }
 
     /// Pure logic behind [`Self::pointer_regions`], separated out so it's testable
     /// against plain `StreamOutputMapping` data without a live Wayland connection.
-    fn compute_pointer_regions(mappings: &HashMap<u32, StreamOutputMapping>) -> Vec<PointerRegion> {
+    fn compute_pointer_regions(
+        mappings: &HashMap<u32, StreamOutputMapping>,
+        outputs: &[OutputRect],
+    ) -> Vec<PointerRegion> {
         if mappings.is_empty() {
-            let (_, _, width, height) = Self::layout_bounds(mappings);
+            let (_, _, width, height) = Self::layout_bounds(mappings, outputs);
             return vec![PointerRegion {
                 mapping_id: None,
                 offset_x: 0,
@@ -662,16 +692,19 @@ impl WlrInputBackend {
             }];
         }
 
-        let (origin_x, origin_y, _, _) = Self::layout_bounds(mappings);
+        let (origin_x, origin_y, _, _) = Self::layout_bounds(mappings, outputs);
         mappings
             .values()
-            .map(|mapping| PointerRegion {
-                mapping_id: mapping.mapping_id.clone(),
-                offset_x: (mapping.x - origin_x).max(0) as u32,
-                offset_y: (mapping.y - origin_y).max(0) as u32,
-                width: mapping.width,
-                height: mapping.height,
-                scale: mapping.scale as f32,
+            .map(|mapping| {
+                let shown = Self::shown_rect(mapping, outputs);
+                PointerRegion {
+                    mapping_id: mapping.mapping_id.clone(),
+                    offset_x: (shown.x - origin_x).max(0) as u32,
+                    offset_y: (shown.y - origin_y).max(0) as u32,
+                    width: shown.width,
+                    height: shown.height,
+                    scale: mapping.scale as f32,
+                }
             })
             .collect()
     }
@@ -682,7 +715,8 @@ impl WlrInputBackend {
     /// protocol has no such field) as a coordinate within the whole layout rather
     /// than any single output's own region.
     pub(crate) fn layout_extent(&self) -> (u32, u32) {
-        self.compute_total_extent()
+        let (_, _, width, height) = Self::layout_bounds(&self.stream_mappings, &self.outputs());
+        (width, height)
     }
 
     /// Flush the Wayland connection.
@@ -724,6 +758,13 @@ impl WlrInputBackend {
         reason = "match arms for each input event variant are individually simple"
     )]
     fn apply_event(&mut self, session_id: &str, event: &InputEvent) -> Result<()> {
+        if matches!(
+            event,
+            InputEvent::Pointer(PointerEvent::MotionAbsolute { .. })
+        ) && let Some(layout) = self.output_layout.as_mut()
+        {
+            layout.refresh();
+        }
         let ctx = self
             .sessions
             .get(session_id)
@@ -771,10 +812,12 @@ impl WlrInputBackend {
                         // above compositor-global 0,0 is a real layout, not an edge
                         // case), then re-normalize against the layout extent for the
                         // wlr protocol.
+                        let outputs = self.outputs();
                         let (origin_x, origin_y, total_w, total_h) =
-                            Self::layout_bounds(&self.stream_mappings);
-                        let pixel_x = f64::from(mapping.x) + nx * f64::from(mapping.width);
-                        let pixel_y = f64::from(mapping.y) + ny * f64::from(mapping.height);
+                            Self::layout_bounds(&self.stream_mappings, &outputs);
+                        let shown = Self::shown_rect(mapping, &outputs);
+                        let pixel_x = f64::from(shown.x) + nx * f64::from(shown.width);
+                        let pixel_y = f64::from(shown.y) + ny * f64::from(shown.height);
                         let layout_x = pixel_x - f64::from(origin_x);
                         let layout_y = pixel_y - f64::from(origin_y);
                         let ax = ((layout_x / f64::from(total_w)) * f64::from(extent)) as u32;
@@ -1495,7 +1538,7 @@ mod tests {
     fn test_layout_bounds_empty() {
         // No stream mappings → reasonable default, origin at (0, 0)
         let mappings = HashMap::new();
-        let bounds = WlrInputBackend::layout_bounds(&mappings);
+        let bounds = WlrInputBackend::layout_bounds(&mappings, &[]);
         assert_eq!(bounds, (0, 0, 1920, 1080));
     }
 
@@ -1515,7 +1558,7 @@ mod tests {
             },
         );
 
-        let bounds = WlrInputBackend::layout_bounds(&mappings);
+        let bounds = WlrInputBackend::layout_bounds(&mappings, &[]);
         assert_eq!(bounds, (0, 0, 2560, 1440));
     }
 
@@ -1547,7 +1590,7 @@ mod tests {
             },
         );
 
-        let bounds = WlrInputBackend::layout_bounds(&mappings);
+        let bounds = WlrInputBackend::layout_bounds(&mappings, &[]);
         assert_eq!(bounds, (0, 0, 4480, 1440)); // 1920 + 2560, max(1080, 1440)
     }
 
@@ -1579,7 +1622,7 @@ mod tests {
             },
         );
 
-        let bounds = WlrInputBackend::layout_bounds(&mappings);
+        let bounds = WlrInputBackend::layout_bounds(&mappings, &[]);
         assert_eq!(bounds, (0, 0, 1920, 2160)); // same width, 1080 + 1080
     }
 
@@ -1614,13 +1657,13 @@ mod tests {
             },
         );
 
-        let bounds = WlrInputBackend::layout_bounds(&mappings);
+        let bounds = WlrInputBackend::layout_bounds(&mappings, &[]);
         assert_eq!(bounds, (-1920, 0, 3840, 1080));
     }
 
     #[test]
     fn test_pointer_regions_no_mappings_falls_back_to_single_region() {
-        let regions = WlrInputBackend::compute_pointer_regions(&HashMap::new());
+        let regions = WlrInputBackend::compute_pointer_regions(&HashMap::new(), &[]);
         assert_eq!(
             regions,
             vec![PointerRegion {
@@ -1662,7 +1705,7 @@ mod tests {
             },
         );
 
-        let mut regions = WlrInputBackend::compute_pointer_regions(&mappings);
+        let mut regions = WlrInputBackend::compute_pointer_regions(&mappings, &[]);
         regions.sort_by_key(|r| r.offset_x);
         assert_eq!(
             regions,
@@ -1720,7 +1763,7 @@ mod tests {
             },
         );
 
-        let mut regions = WlrInputBackend::compute_pointer_regions(&mappings);
+        let mut regions = WlrInputBackend::compute_pointer_regions(&mappings, &[]);
         regions.sort_by_key(|r| r.offset_x);
         assert_eq!(
             regions[0].scale, 2.0,
@@ -1763,7 +1806,7 @@ mod tests {
             },
         );
 
-        let mut regions = WlrInputBackend::compute_pointer_regions(&mappings);
+        let mut regions = WlrInputBackend::compute_pointer_regions(&mappings, &[]);
         regions.sort_by_key(|r| r.mapping_id.clone());
         assert_eq!(
             regions,
@@ -1786,5 +1829,48 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_single_shared_output_is_placed_among_the_ones_not_shared() {
+        // The second of two outputs is shared, at scale 2: 1920x1080 pixels, 960x540 logical.
+        let mappings = HashMap::from([(
+            7,
+            StreamOutputMapping {
+                stream_node_id: 7,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                mapping_id: None,
+                scale: 2,
+            },
+        )]);
+        let outputs = [
+            OutputRect {
+                x: -1280,
+                y: 0,
+                width: 1280,
+                height: 720,
+            },
+            OutputRect {
+                x: 0,
+                y: 0,
+                width: 960,
+                height: 540,
+            },
+        ];
+
+        assert_eq!(
+            WlrInputBackend::layout_bounds(&mappings, &outputs),
+            (-1280, 0, 2240, 720)
+        );
+        assert_eq!(
+            WlrInputBackend::shown_rect(&mappings[&7], &outputs),
+            outputs[1]
+        );
+        let regions = WlrInputBackend::compute_pointer_regions(&mappings, &outputs);
+        assert_eq!((regions[0].offset_x, regions[0].offset_y), (1280, 0));
+        assert_eq!((regions[0].width, regions[0].height), (960, 540));
     }
 }

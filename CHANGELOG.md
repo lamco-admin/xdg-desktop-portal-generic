@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **An absolute pointer position lands on the shared output.** The wlr virtual pointer spans every
+  output of the compositor, but positions were placed in a box around the shared streams only, so
+  sharing one of several outputs spread the pointer across all of them. Output sizes were also
+  taken in pixels, which put positions wrong when an output was scaled. The input backend now reads
+  the compositor's logical layout, and the EIS pointer regions follow it.
+
 ## [3.0.0] - 2026-12-07
 
 ### Breaking
