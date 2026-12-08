@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- MSRV raised to 1.95. The 3.0.0 dependency lamco-frame-orientation
+  declares rust-version 1.95, so 3.0.0 didn't build on its declared 1.89.
+
 ## [3.0.0] - 2026-12-07
 
 ### Breaking
