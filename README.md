@@ -98,8 +98,8 @@ curl -fsSL https://apt.lamco.ai/key.gpg | gpg --import
 # or: gpg --keyserver keyserver.ubuntu.com --recv-keys CA11F781516743D5D9A1A12F17B95B68A50CD3A7
 gpg --verify SHA256SUMS.asc SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
-tar xzf xdg-desktop-portal-generic-2.0.4-x86_64-linux-gnu.tar.gz
-cd xdg-desktop-portal-generic-2.0.4-x86_64-linux-gnu
+tar xzf xdg-desktop-portal-generic-3.0.0-x86_64-linux-gnu.tar.gz
+cd xdg-desktop-portal-generic-3.0.0-x86_64-linux-gnu
 sudo ./install.sh
 ```
 
