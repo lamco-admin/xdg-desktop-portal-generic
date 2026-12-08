@@ -95,6 +95,24 @@ pub trait InputBackend: Send + Sync {
     fn create_context(&mut self, session_id: &str, devices: DeviceTypes)
     -> Result<Option<OwnedFd>>;
 
+    /// Make the devices the `Notify*` methods inject through, for a session that
+    /// may never connect over EIS.
+    ///
+    /// [`Self::create_context`] on the same session must still succeed afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the devices can't be made.
+    fn open_notify_context(&mut self, session_id: &str, devices: DeviceTypes) -> Result<()> {
+        self.create_context(session_id, devices).map(drop)
+    }
+
+    /// The size, in the compositor's logical coordinates, of the output whose
+    /// logical position is `position`. `None` when the backend doesn't know.
+    fn output_logical_size(&mut self, _position: (i32, i32)) -> Option<(u32, u32)> {
+        None
+    }
+
     /// Destroy an input context for a session.
     ///
     /// Releases all resources associated with the session's input context.

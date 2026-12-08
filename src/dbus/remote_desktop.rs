@@ -158,6 +158,49 @@ impl RemoteDesktopInterface {
         Ok(session_handle.to_string())
     }
 
+    /// Tells the input backend what a started session shares, and makes its devices.
+    async fn prepare_input(&self, session_id: &str, streams: &[StreamInfo], devices: DeviceTypes) {
+        let mut backend = self.input_backend.lock().await;
+
+        // Stream-to-output mappings, for multi-monitor absolute positioning.
+        if !streams.is_empty() {
+            let mappings: Vec<crate::types::StreamOutputMapping> = streams
+                .iter()
+                .map(|s| crate::types::StreamOutputMapping {
+                    stream_node_id: s.node_id,
+                    x: s.position.0,
+                    y: s.position.1,
+                    width: s.size.0,
+                    height: s.size.1,
+                    mapping_id: s.mapping_id.clone(),
+                    scale: s.scale,
+                })
+                .collect();
+            backend.set_stream_mappings(mappings);
+        }
+
+        // After the mappings, so a client's EIS regions and `Notify*` positions agree.
+        if devices.to_bits() != 0
+            && let Err(e) = backend.open_notify_context(session_id, devices)
+        {
+            tracing::warn!(session_id, "No input devices for Notify*: {e}");
+        }
+    }
+
+    /// A session stream's logical position and size.
+    async fn stream_geometry(
+        &self,
+        session_handle: &ObjectPath<'_>,
+        stream: u32,
+    ) -> zbus::fdo::Result<((i32, i32), (u32, u32))> {
+        let manager = self.session_manager.lock().await;
+        manager
+            .get_session(session_handle)
+            .and_then(|session| session.streams.iter().find(|s| s.node_id == stream))
+            .map(|s| (s.position, s.size))
+            .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()).into())
+    }
+
     /// Build stream results for D-Bus response (combined `RemoteDesktop`+`ScreenCast`).
     ///
     /// Same format as `ScreenCast.Start` response: `streams` key with
@@ -399,7 +442,8 @@ impl RemoteDesktopInterface {
             .into());
         }
 
-        let device_bits = session.device_types.to_bits();
+        let device_types = session.device_types;
+        let device_bits = device_types.to_bits();
         let sources_selected = session.sources_selected;
         let clipboard_enabled = session.clipboard_enabled;
         let sources = session.sources.clone();
@@ -407,7 +451,7 @@ impl RemoteDesktopInterface {
 
         // If sources were selected (combined RemoteDesktop+ScreenCast session),
         // create capture streams before starting the session.
-        let streams = if sources_selected && !sources.is_empty() {
+        let mut streams = if sources_selected && !sources.is_empty() {
             let mut backend = self.capture_backend.lock().await;
             backend
                 .create_capture_session(&sources, CursorMode::default())
@@ -415,6 +459,7 @@ impl RemoteDesktopInterface {
         } else {
             vec![]
         };
+        super::use_logical_sizes(&mut streams, self.input_backend.lock().await.as_mut());
 
         if let Err(e) = session.start(streams.clone()) {
             self.session_resources()
@@ -423,25 +468,8 @@ impl RemoteDesktopInterface {
             return Err(e.into());
         }
 
-        // If we created capture streams, set up stream-to-output mappings
-        // for multi-monitor absolute pointer positioning.
-        if !streams.is_empty() {
-            let mappings: Vec<crate::types::StreamOutputMapping> = streams
-                .iter()
-                .map(|s| crate::types::StreamOutputMapping {
-                    stream_node_id: s.node_id,
-                    x: s.position.0,
-                    y: s.position.1,
-                    width: s.size.0,
-                    height: s.size.1,
-                    mapping_id: s.mapping_id.clone(),
-                    scale: s.scale,
-                })
-                .collect();
-
-            let mut backend = self.input_backend.lock().await;
-            backend.set_stream_mappings(mappings);
-        }
+        self.prepare_input(session_handle.as_str(), &streams, device_types)
+            .await;
 
         let mut results = HashMap::new();
         results.insert("devices".to_string(), OwnedVariant::from(device_bits));
@@ -537,64 +565,34 @@ impl RemoteDesktopInterface {
         let session_id = session_handle.to_string();
 
         let mut backend = self.input_backend.lock().await;
-
-        match backend.protocol_type() {
-            InputProtocol::Eis => {
-                let fd = backend
-                    .create_context(&session_id, device_types)
-                    .map_err(|e| PortalError::EisCreationFailed(e.to_string()))?
-                    .ok_or_else(|| {
-                        PortalError::EisCreationFailed("EIS backend returned no fd".to_string())
-                    })?;
-
-                drop(backend);
-                let mut manager = self.session_manager.lock().await;
-                let session = manager
-                    .get_session_mut(&session_handle)
-                    .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
-
-                #[expect(
-                    clippy::items_after_statements,
-                    reason = "static counter is logically scoped to its usage point"
-                )]
-                static CONTEXT_ID: std::sync::atomic::AtomicU32 =
-                    std::sync::atomic::AtomicU32::new(0);
-                let context_id = CONTEXT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                session.connect_to_eis(context_id)?;
-
-                tracing::info!(
-                    session_id = %session_handle,
-                    context_id = context_id,
-                    protocol = "EIS",
-                    "Input connection established"
-                );
-
-                Ok(Fd::from(fd))
-            }
-            InputProtocol::WlrVirtualInput => {
-                backend
-                    .create_context(&session_id, device_types)
-                    .map_err(|e| PortalError::EisCreationFailed(e.to_string()))?;
-
-                drop(backend);
-                let mut manager = self.session_manager.lock().await;
-                let session = manager
-                    .get_session_mut(&session_handle)
-                    .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
-
-                session.devices_selected = true;
-
-                tracing::info!(
-                    session_id = %session_handle,
-                    protocol = "wlr-virtual-input",
-                    "Input context created (use Notify* methods)"
-                );
-
-                Err(zbus::fdo::Error::NotSupported(
-                    "EIS not available. Use NotifyPointerMotion, NotifyKeyboardKeycode, etc. for input injection.".to_string()
-                ))
-            }
+        if backend.protocol_type() != InputProtocol::Eis {
+            return Err(zbus::fdo::Error::NotSupported(
+                "EIS not available. Use NotifyPointerMotion, NotifyKeyboardKeycode, etc. for input injection.".to_string()
+            ));
         }
+        let fd = backend
+            .create_context(&session_id, device_types)
+            .map_err(|e| PortalError::EisCreationFailed(e.to_string()))?
+            .ok_or_else(|| {
+                PortalError::EisCreationFailed("EIS backend returned no fd".to_string())
+            })?;
+        drop(backend);
+
+        static CONTEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let context_id = CONTEXT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let session = manager
+            .get_session_mut(&session_handle)
+            .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
+        session.connect_to_eis(context_id)?;
+
+        tracing::info!(
+            session_id = %session_handle,
+            context_id = context_id,
+            protocol = "EIS",
+            "Input connection established"
+        );
+
+        Ok(Fd::from(fd))
     }
 
     // === Input notification methods ===
@@ -640,6 +638,9 @@ impl RemoteDesktopInterface {
 
     /// Notify of absolute pointer motion.
     ///
+    /// `x` and `y` are in the stream's logical coordinate space: from the
+    /// stream's top left corner, in the units of its `size` property.
+    ///
     /// # Errors
     ///
     /// Returns `zbus::fdo::Error` if the session is not found or pointer is not enabled.
@@ -665,16 +666,17 @@ impl RemoteDesktopInterface {
         let session_id = self
             .authorize_input(&session_handle, &header, InputDevice::Pointer, Some(stream))
             .await?;
+        let (position, size) = self.stream_geometry(&session_handle, stream).await?;
 
         let mut backend = self.input_backend.lock().await;
+        // The output may have been rescaled or rotated since `Start`.
+        let (width, height) = backend.output_logical_size(position).unwrap_or(size);
         backend.inject_event(
             &session_id,
             InputEvent::Pointer(PointerEvent::MotionAbsolute {
-                x,
-                y,
-                // D-Bus NotifyPointerMotionAbsolute spec defines x,y as already
-                // normalized [0,1]; the stream_mappings table supplies the
-                // output geometry. Signal with 0 extents to keep that contract.
+                x: x / f64::from(width.max(1)),
+                y: y / f64::from(height.max(1)),
+                // An extent of 0 says x and y are fractions of the stream.
                 x_extent: 0,
                 y_extent: 0,
                 stream,

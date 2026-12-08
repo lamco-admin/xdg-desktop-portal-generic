@@ -14,6 +14,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sharing one of several outputs spread the pointer across all of them. Output sizes were also
   taken in pixels, which put positions wrong when an output was scaled. The input backend now reads
   the compositor's logical layout, and the EIS pointer regions follow it.
+- **`NotifyPointerMotionAbsolute` takes stream coordinates**, as the portal specification says: "the
+  new pointer position in the streams logical coordinate space". The backend read them as fractions
+  from 0 to 1, so any position past 1 landed on the far edge.
+- **A stream's `size` is its size in compositor coordinates**, not the captured buffer's pixels. The
+  two differ on a scaled or rotated output.
+- **`RemoteDesktop.ConnectToEIS` answers.** It locked the session manager a second time while still
+  holding it, so the call never returned and every later call on any session hung with it.
+- **EIS clients are served.** The daemon never read their sockets, so the handshake didn't finish
+  and no device appeared, for `RemoteDesktop` and `InputCapture` alike.
+- **An EIS device only carries interfaces the client knows.** `ei_text` was added for every client
+  with a keyboard, and libei builds without it dropped the connection.
+- **The `Notify*` methods work without `ConnectToEIS`.** Input devices were only made there, so each
+  call failed with "Session not found". `Start` makes them now.
 
 ## [3.0.0] - 2026-12-07
 

@@ -59,6 +59,19 @@ impl Response {
     }
 }
 
+/// The portal gives a stream's `size` in compositor coordinates, which aren't the
+/// captured buffer's pixels when the output is scaled or rotated.
+pub(crate) fn use_logical_sizes(
+    streams: &mut [crate::types::StreamInfo],
+    input: &mut dyn crate::services::input::InputBackend,
+) {
+    for stream in streams {
+        if let Some(size) = input.output_logical_size(stream.position) {
+            stream.size = size;
+        }
+    }
+}
+
 /// The unique bus name of the peer that sent a method call.
 ///
 /// # Errors

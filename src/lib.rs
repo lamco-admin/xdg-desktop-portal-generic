@@ -323,6 +323,9 @@ impl PortalBackend {
             });
         }
 
+        // Nothing else reads an EIS client's socket, its handshake included.
+        tokio::spawn(Self::serve_eis_clients(Arc::clone(&self.input_backend)));
+
         // Every path that ends a session releases its resources here.
         let resources = dbus::SessionResources::new(
             Arc::clone(&self.input_backend),
@@ -653,6 +656,28 @@ impl PortalBackend {
                     }
                 }
             }
+        }
+    }
+
+    /// Reads and forwards what EIS clients have sent. Polled, since the backend
+    /// trait exposes no descriptor to wait on: often while a client is connected,
+    /// seldom otherwise.
+    async fn serve_eis_clients(input_backend: Arc<Mutex<Box<dyn InputBackend>>>) {
+        const CONNECTED: std::time::Duration = std::time::Duration::from_millis(4);
+        const IDLE: std::time::Duration = std::time::Duration::from_millis(50);
+        loop {
+            let wait = {
+                let mut backend = input_backend.lock().await;
+                if backend.context_count() == 0 {
+                    IDLE
+                } else {
+                    if let Err(e) = backend.process_events() {
+                        tracing::warn!("Failed to process input events: {e}");
+                    }
+                    CONNECTED
+                }
+            };
+            tokio::time::sleep(wait).await;
         }
     }
 

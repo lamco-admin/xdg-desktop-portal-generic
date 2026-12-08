@@ -443,11 +443,12 @@ impl ScreenCastInterface {
 
         // Create capture streams via capture backend
         let mut backend = self.capture_backend.lock().await;
-        let streams = backend
+        let mut streams = backend
             .create_capture_session(&sources, cursor_mode)
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
 
         drop(backend);
+        super::use_logical_sizes(&mut streams, self.input_backend.lock().await.as_mut());
 
         // Start the session with streams
         if let Err(e) = session.start(streams.clone()) {

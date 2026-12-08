@@ -281,6 +281,14 @@ impl EisSession {
         let converter = EisRequestConverter::new(&self.context, resp, 1);
         let connection = converter.handle().clone();
 
+        // Only what the client negotiated: reis's `add_seat` leaves the rest out of
+        // the seat, but `add_device` still makes their objects, and libei
+        // disconnects on an interface it doesn't know (`ei_text` before 1.6).
+        let mut capabilities = capabilities;
+        if !connection.has_interface("ei_text") {
+            capabilities.remove(DeviceCapability::Text);
+        }
+
         // Add a seat with the requested capabilities
         let seat = connection.add_seat(Some("portal-input"), capabilities);
 

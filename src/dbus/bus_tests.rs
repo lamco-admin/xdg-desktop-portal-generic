@@ -28,7 +28,9 @@ use crate::{
         input::{InputBackend, InputProtocol},
     },
     session::SessionManager,
-    types::{CursorMode, DeviceTypes, InputEvent, SourceInfo, SourceType, StreamInfo},
+    types::{
+        CursorMode, DeviceTypes, InputEvent, PointerEvent, SourceInfo, SourceType, StreamInfo,
+    },
     wayland::AvailableProtocols,
 };
 
@@ -87,21 +89,39 @@ struct Recorded {
     destroyed_contexts: Arc<StdMutex<Vec<String>>>,
     destroyed_streams: Arc<StdMutex<Vec<Vec<u32>>>>,
     captures_created: Arc<StdMutex<usize>>,
+    /// Whether the mock input backend speaks EIS.
+    eis: Arc<std::sync::atomic::AtomicBool>,
+    /// The sessions that have input devices.
+    contexts: Arc<StdMutex<Vec<String>>>,
 }
 
 struct MockInput(Recorded);
 
 impl InputBackend for MockInput {
     fn protocol_type(&self) -> InputProtocol {
-        InputProtocol::WlrVirtualInput
+        if self.0.eis.load(std::sync::atomic::Ordering::SeqCst) {
+            InputProtocol::Eis
+        } else {
+            InputProtocol::WlrVirtualInput
+        }
     }
 
     fn create_context(
         &mut self,
-        _session_id: &str,
+        session_id: &str,
         _devices: DeviceTypes,
     ) -> Result<Option<std::os::unix::io::OwnedFd>> {
-        Ok(None)
+        self.0.contexts.lock().unwrap().push(session_id.to_string());
+        if self.protocol_type() != InputProtocol::Eis {
+            return Ok(None);
+        }
+        let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        Ok(Some(client.into()))
+    }
+
+    // Every output is shown at half its pixel size.
+    fn output_logical_size(&mut self, _position: (i32, i32)) -> Option<(u32, u32)> {
+        Some((960, 540))
     }
 
     fn destroy_context(&mut self, session_id: &str) -> Result<()> {
@@ -1125,4 +1145,62 @@ async fn out_of_range_codes_and_foreign_streams_are_refused() {
     assert_eq!(error_name(&allowed), None);
     assert_eq!(injected(), 2);
     assert!(portal.session_exists(&other_session).await);
+}
+
+#[tokio::test]
+async fn absolute_motion_takes_stream_logical_coordinates() {
+    let Some(portal) = Portal::start().await else {
+        return;
+    };
+    let owner = portal.client().await;
+    let session = started_with_stream(&portal, &owner, "logical").await;
+    assert_eq!(portal.recorded.contexts.lock().unwrap().len(), 1);
+
+    let body = (path(&session), no_options(), 101u32, 240.0f64, 405.0f64);
+    let moved = call(
+        &owner,
+        PATH,
+        REMOTE_DESKTOP,
+        "NotifyPointerMotionAbsolute",
+        &body,
+    )
+    .await;
+    assert_eq!(error_name(&moved), None);
+
+    let injected = portal.recorded.injected.lock().unwrap();
+    let Some((_, InputEvent::Pointer(PointerEvent::MotionAbsolute { x, y, .. }))) = injected.last()
+    else {
+        panic!("no absolute motion reached the backend: {injected:?}");
+    };
+    assert!(
+        (x - 0.25).abs() < 1e-9 && (y - 0.75).abs() < 1e-9,
+        "{x}, {y}"
+    );
+}
+
+#[tokio::test]
+async fn connect_to_eis_answers() {
+    let Some(portal) = Portal::start().await else {
+        return;
+    };
+    let owner = portal.client().await;
+    for eis in [true, false] {
+        portal
+            .recorded
+            .eis
+            .store(eis, std::sync::atomic::Ordering::SeqCst);
+        let token = if eis { "eis" } else { "no_eis" };
+        let session = started_with_stream(&portal, &owner, token).await;
+
+        let body = (path(&session), APP_ID, no_options());
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            call(&owner, PATH, REMOTE_DESKTOP, "ConnectToEIS", &body),
+        )
+        .await
+        .expect("ConnectToEIS never answered");
+        assert_eq!(answer.is_ok(), eis, "{answer:?}");
+        // The session manager must be free again.
+        assert!(portal.session_exists(&session).await);
+    }
 }

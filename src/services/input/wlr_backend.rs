@@ -1231,6 +1231,16 @@ impl InputBackend for WlrInputBackend {
             self.stream_mappings.insert(mapping.stream_node_id, mapping);
         }
     }
+
+    fn output_logical_size(&mut self, position: (i32, i32)) -> Option<(u32, u32)> {
+        let layout = self.output_layout.as_mut()?;
+        layout.refresh();
+        layout
+            .rects()
+            .iter()
+            .find(|o| (o.x, o.y) == position)
+            .map(|o| (o.width, o.height))
+    }
 }
 
 // Wayland dispatch implementations

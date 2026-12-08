@@ -373,7 +373,7 @@ impl InputBackend for EisBridgeBackend {
         )?;
 
         // Create wlr virtual devices for forwarding
-        self.wlr.create_context(session_id, devices)?;
+        self.open_notify_context(session_id, devices)?;
 
         self.sessions.insert(session_id.to_string(), eis_session);
 
@@ -383,6 +383,18 @@ impl InputBackend for EisBridgeBackend {
         );
 
         Ok(Some(client_fd))
+    }
+
+    fn open_notify_context(&mut self, session_id: &str, devices: DeviceTypes) -> Result<()> {
+        // `Start` makes these for the `Notify*` methods, and `ConnectToEIS` may follow.
+        if self.wlr.has_context(session_id) {
+            return Ok(());
+        }
+        self.wlr.create_context(session_id, devices).map(drop)
+    }
+
+    fn output_logical_size(&mut self, position: (i32, i32)) -> Option<(u32, u32)> {
+        self.wlr.output_logical_size(position)
     }
 
     fn destroy_context(&mut self, session_id: &str) -> Result<()> {
