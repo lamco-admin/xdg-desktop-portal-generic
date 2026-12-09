@@ -12,8 +12,8 @@ use crate::{
     error::PortalError,
     pipewire::PipeWireManager,
     services::{capture::CaptureBackend, input::InputBackend},
-    session::{PersistMode, RestoreData, SessionManager},
-    types::{CursorMode, SourceInfo, SourceType, StreamInfo},
+    session::{PersistMode, RestoreData, Session, SessionManager, SourceOffer},
+    types::{CursorMode, DeviceTypes, SourceInfo, SourceType, StreamInfo},
 };
 
 /// `ScreenCast` portal interface implementation.
@@ -29,13 +29,15 @@ pub struct ScreenCastInterface {
     /// How `SelectSources` asks for the user's choice, read from the
     /// environment at startup.
     source_selection: SourceSelectionConfig,
+    /// Whose Access dialog asks before a session starts.
+    access_service: super::consent::AccessService,
 }
 
 impl ScreenCastInterface {
     /// Create a new `ScreenCast` interface with a capture backend.
     ///
-    /// Reads `XDP_GENERIC_SOURCE_PICKER` and `XDP_GENERIC_AUTO_SELECT` from
-    /// the environment.
+    /// Reads `XDP_GENERIC_SOURCE_PICKER`, `XDP_GENERIC_AUTO_SELECT` and
+    /// `XDP_GENERIC_ACCESS_SERVICE` from the environment.
     pub fn new(
         session_manager: Arc<Mutex<SessionManager>>,
         capture_backend: Arc<Mutex<Box<dyn CaptureBackend>>>,
@@ -48,6 +50,7 @@ impl ScreenCastInterface {
             pipewire_manager,
             input_backend,
             source_selection: SourceSelectionConfig::from_env(),
+            access_service: super::consent::AccessService::from_env(),
         }
     }
 
@@ -179,6 +182,35 @@ impl ScreenCastInterface {
                 .expect("stream data Variant converts to OwnedVariant"),
         );
         results
+    }
+
+    /// Refuse a session without sources, one with input devices, or one that
+    /// can't start, before anything is created: a refused Start must not leave
+    /// a capture running, and its consent dialog asks about the screen only.
+    fn check_startable(session: &Session) -> zbus::fdo::Result<()> {
+        if !session.sources_selected {
+            return Err(PortalError::InvalidState {
+                expected: "Sources selected".to_string(),
+                actual: "No sources selected".to_string(),
+            }
+            .into());
+        }
+        if session.devices_selected {
+            // RemoteDesktop.Start asks about the devices too.
+            return Err(PortalError::InvalidState {
+                expected: "A session without input devices".to_string(),
+                actual: "Input devices selected".to_string(),
+            }
+            .into());
+        }
+        if !session.can_start() {
+            return Err(PortalError::InvalidState {
+                expected: "Init".to_string(),
+                actual: session.state.to_string(),
+            }
+            .into());
+        }
+        Ok(())
     }
 }
 
@@ -332,27 +364,40 @@ impl ScreenCastInterface {
             .filter_map(|name| sources.iter().find(|s| s.name == *name).cloned())
             .collect();
 
-        let selection = if restored.is_empty() {
+        // Without a picker, the consent dialog at Start offers every source,
+        // the auto-selected one preselected. A picker's or a restore grant's
+        // choice is offered as it was made.
+        let (selection, every_source) = if restored.is_empty() {
             // The picker waits on the user, so it runs on a blocking thread and
             // without the session manager lock.
             let config = self.source_selection.clone();
-            tokio::task::spawn_blocking(move || {
+            let every_source = config.picker.is_none().then(|| sources.clone());
+            let selection = tokio::task::spawn_blocking(move || {
                 select_sources_interactively(&sources, multiple, &config)
             })
             .await
-            .map_err(|e| zbus::fdo::Error::Failed(format!("Source selection failed: {e}")))?
+            .map_err(|e| zbus::fdo::Error::Failed(format!("Source selection failed: {e}")))?;
+            (selection, every_source)
         } else {
             tracing::info!(
                 count = restored.len(),
                 names = ?restored.iter().map(|s| &s.name).collect::<Vec<_>>(),
                 "Restored sources from a restore grant"
             );
-            SourceSelection::Selected(restored)
+            (SourceSelection::Selected(restored), None)
         };
 
         let SourceSelection::Selected(selected_sources) = selection else {
             request.finish().await;
             return Ok((Response::Cancelled.to_u32(), empty_results()));
+        };
+        let offer = match every_source {
+            Some(sources) => SourceOffer {
+                sources,
+                multiple,
+                preselect_all: false,
+            },
+            None => SourceOffer::chosen(selected_sources.clone(), multiple),
         };
 
         let mut manager = self.session_manager.lock().await;
@@ -365,6 +410,7 @@ impl ScreenCastInterface {
         session.persist_mode = persist_mode;
         session.restore_data = restore_data;
         session.select_sources(selected_sources)?;
+        manager.set_source_offer(&session_handle, offer)?;
         drop(manager);
 
         // Remove Request object after method completes
@@ -388,8 +434,8 @@ impl ScreenCastInterface {
         options: HashMap<String, OwnedVariant>,
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(object_server)] server: &zbus::ObjectServer,
+        #[zbus(connection)] connection: &zbus::Connection,
     ) -> zbus::fdo::Result<(u32, HashMap<String, OwnedVariant>)> {
-        let _ = parent_window;
         let sender = header
             .sender()
             .ok_or_else(|| zbus::fdo::Error::Failed("Missing sender".to_string()))?
@@ -413,32 +459,45 @@ impl ScreenCastInterface {
 
         let cursor_mode = Self::get_cursor_mode(&options);
 
+        // Ask the user before creating anything, without holding the session
+        // manager: closing the session while the dialog is open dismisses it.
+        let (offer, lifetime) = {
+            let manager = self.session_manager.lock().await;
+            manager.validate_session(&session_handle, app_id, &sender)?;
+            let session = manager
+                .get_session(&session_handle)
+                .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
+            Self::check_startable(session)?;
+            let offer = manager.source_offer(&session_handle).ok_or_else(|| {
+                zbus::fdo::Error::Failed("Selected sources have no offer".to_string())
+            })?;
+            (offer, manager.session_lifetime(&session_handle)?)
+        };
+        let Some(sources) = super::consent::request_access(
+            connection,
+            &self.access_service,
+            &handle,
+            app_id,
+            parent_window,
+            Some(&offer),
+            DeviceTypes::default(),
+            lifetime,
+        )
+        .await?
+        else {
+            tracing::info!(session_id = %session_handle, "Screen sharing was not allowed");
+            request.finish().await;
+            return Ok((Response::Cancelled.to_u32(), empty_results()));
+        };
+
         let mut manager = self.session_manager.lock().await;
         manager.validate_session(&session_handle, app_id, &sender)?;
-
         let session = manager
             .get_session_mut(&session_handle)
             .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
-
-        if !session.sources_selected {
-            return Err(PortalError::InvalidState {
-                expected: "Sources selected".to_string(),
-                actual: "No sources selected".to_string(),
-            }
-            .into());
-        }
-
-        // Refuse a second Start, or one on a session that can't start, before
-        // creating anything: a refused Start must not leave a capture running.
-        if !session.can_start() {
-            return Err(PortalError::InvalidState {
-                expected: "Init".to_string(),
-                actual: session.state.to_string(),
-            }
-            .into());
-        }
-
-        let sources = session.sources.clone();
+        // Another Start may have run while the dialog was open.
+        Self::check_startable(session)?;
+        session.sources.clone_from(&sources);
         let persist_mode = session.persist_mode;
 
         // Create capture streams via capture backend
@@ -584,8 +643,8 @@ pub(crate) enum AutoSelect {
     /// Select nothing, so the request is cancelled (`XDP_GENERIC_AUTO_SELECT=none`): every
     /// screen cast then needs a picker.
     Disabled,
-    /// Select the first source. The default, as in 1.x and as xdg-desktop-portal-wlr does with
-    /// no chooser: whoever runs the backend without a picker has chosen that.
+    /// Preselect the first source; the consent dialog at `Start` offers every source. The
+    /// default, so a backend without a picker still lets the user choose.
     #[default]
     First,
 }
@@ -650,7 +709,8 @@ enum SourceSelection {
 ///   The tool receives source names (one per line) on stdin and should write
 ///   the selected source name(s) to stdout (one per line).
 /// - `XDP_GENERIC_AUTO_SELECT`: with no picker configured, `first` (the
-///   default) selects the first source without asking and `none` cancels.
+///   default) preselects the first source for the consent dialog, which
+///   offers every source, and `none` cancels.
 ///
 /// A picker that exits with a non-zero status, can't be started, or selects
 /// nothing cancels the request; so does having no picker with auto-select
@@ -699,8 +759,8 @@ fn select_sources_interactively(
         (AutoSelect::First, Some(first)) => {
             tracing::info!(
                 source = %first.name,
-                "No source picker configured, so the first source is selected \
-                 (XDP_GENERIC_AUTO_SELECT=none asks for a picker instead)"
+                "No source picker configured, so the first source is preselected for the \
+                 consent dialog (XDP_GENERIC_AUTO_SELECT=none asks for a picker instead)"
             );
             SourceSelection::Selected(vec![first.clone()])
         }

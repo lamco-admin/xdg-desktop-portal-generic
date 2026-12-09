@@ -63,6 +63,8 @@ Runtime:
 - A Wayland compositor with ext- or wlr- protocol support
 - PipeWire (for ScreenCast)
 - `xdg-desktop-portal` (the frontend daemon)
+- `xdg-desktop-portal-gtk`, whose Access dialog asks the user before any
+  screen cast or remote desktop session starts
 
 ### Distro-Specific Packages
 
@@ -212,22 +214,42 @@ All configuration is via environment variables, set before the service starts
 | Variable | Value | Description |
 |----------|-------|-------------|
 | `XDP_GENERIC_SOURCE_PICKER` | path to executable | External tool for ScreenCast source selection UI |
-| `XDP_GENERIC_AUTO_SELECT` | `first`, `none` | With no source picker configured: `first` (the default) selects the first source without asking, `none` cancels the request |
+| `XDP_GENERIC_AUTO_SELECT` | `first`, `none` | With no source picker configured: `first` (the default) lets the consent dialog offer every source, the first preselected; `none` cancels the request |
+| `XDP_GENERIC_ACCESS_SERVICE` | D-Bus well-known name | Portal backend whose Access dialog asks before a session starts (default: `org.freedesktop.impl.portal.desktop.gtk`) |
 | `XDP_GENERIC_COLOR_PICKER` | path to executable | External tool for Screenshot color picking |
+
+#### Asking Before a Session Starts
+
+Before a ScreenCast or RemoteDesktop session starts, the backend asks the
+user through the Access dialog of `xdg-desktop-portal-gtk`. The dialog names
+the application, lists what may be shared and which input devices may be
+controlled, and offers **Allow** and **Deny**. Nothing is captured and no
+input device is created until the user allows it; denying or dismissing the
+dialog cancels the request, and closing the session closes the dialog. An
+input-only RemoteDesktop session asks as well.
+
+On a desktop whose own portal backend provides the Access dialog, set
+`XDP_GENERIC_ACCESS_SERVICE` to that backend's bus name, for example
+`org.freedesktop.impl.portal.desktop.cosmic` on COSMIC. If the named service
+isn't running and can't be activated, `Start` fails; it never starts without
+asking.
 
 #### Choosing What a Screen Cast Captures
 
 A ScreenCast request captures only what the user chose. The backend asks
 the source picker. If the picker exits with a non-zero status, can't be
 started, or outputs nothing that names a source, the request is cancelled.
+The consent dialog then shows the picker's choice for approval; a picker
+chooses, but doesn't authorize.
 
-With no source picker configured, the first source is captured without asking,
-as in 1.x. Set `XDP_GENERIC_AUTO_SELECT=none` to have such requests cancelled
-instead, so that every screen cast needs a picker. A cancelled picker never
-falls back to the first source.
+With no source picker configured, the consent dialog offers every source, the
+first preselected. Set `XDP_GENERIC_AUTO_SELECT=none` to have such requests
+cancelled instead, so that every screen cast needs a picker. A cancelled
+picker never falls back to the first source.
 
 An application that asked to persist its cast (`persist_mode` 1 or 2) gets
-back restore data it can present on a later request to skip the picker. The
+back restore data it can present on a later request to skip the picker; the
+consent dialog is still shown. The
 restore data is a token for a selection the backend keeps in memory, bound
 to the application's ID and used once; each persisting `Start` issues a new
 one. Transient grants last at most a day and persistent ones at most 30

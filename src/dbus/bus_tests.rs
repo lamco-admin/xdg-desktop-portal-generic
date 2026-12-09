@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex as StdMutex},
 };
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use zbus::{Connection, ObjectPath, OwnedVariant, Variant};
 
 use super::{
@@ -27,7 +27,7 @@ use crate::{
         capture::{CaptureBackend, CaptureProtocol},
         input::{InputBackend, InputProtocol},
     },
-    session::SessionManager,
+    session::{SessionManager, SourceOffer},
     types::{
         CursorMode, DeviceTypes, InputEvent, PointerEvent, SourceInfo, SourceType, StreamInfo,
     },
@@ -224,6 +224,128 @@ fn test_source(id: u32, name: &str) -> SourceInfo {
     }
 }
 
+/// An Access dialog choice: id, label, values, initial value.
+type AccessChoice = (String, String, Vec<(String, String)>, String);
+
+/// How the fake Access dialog answers.
+#[derive(Clone, Copy, Debug, Default)]
+enum AccessAnswer {
+    /// Allow, keeping each choice at its initial value, or answering the
+    /// single `source` choice with the given value.
+    #[default]
+    Allow,
+    AllowSource(&'static str),
+    Deny,
+    /// Leave the dialog open until its request is closed.
+    Hold,
+}
+
+#[derive(Default)]
+struct AccessState {
+    answer: AccessAnswer,
+    /// Handle, title and choices of each dialog shown.
+    asked: Vec<(String, String, Vec<AccessChoice>)>,
+    /// Handles of dialogs closed through their request.
+    closed: Vec<String>,
+}
+
+/// A stand-in for xdg-desktop-portal-gtk's Access dialog.
+#[derive(Clone, Default)]
+struct FakeAccess(Arc<StdMutex<AccessState>>);
+
+impl FakeAccess {
+    fn answer(&self, answer: AccessAnswer) {
+        self.0.lock().unwrap().answer = answer;
+    }
+
+    fn asked(&self) -> Vec<(String, String, Vec<AccessChoice>)> {
+        self.0.lock().unwrap().asked.clone()
+    }
+
+    fn closed(&self) -> Vec<String> {
+        self.0.lock().unwrap().closed.clone()
+    }
+}
+
+#[zbus::interface(name = "org.freedesktop.impl.portal.Access")]
+impl FakeAccess {
+    #[expect(clippy::too_many_arguments, reason = "the Access dialog's signature")]
+    async fn access_dialog(
+        &self,
+        handle: ObjectPath<'_>,
+        app_id: &str,
+        parent_window: &str,
+        title: &str,
+        subtitle: &str,
+        body: &str,
+        options: HashMap<String, OwnedVariant>,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+    ) -> (u32, HashMap<String, OwnedVariant>) {
+        let _ = (app_id, parent_window, subtitle, body);
+        let choices: Vec<AccessChoice> = options
+            .get("choices")
+            .map(|value| value.try_clone().unwrap().try_into().unwrap())
+            .unwrap_or_default();
+        let answer = {
+            let mut state = self.0.lock().unwrap();
+            state
+                .asked
+                .push((handle.to_string(), title.to_string(), choices.clone()));
+            state.answer
+        };
+        let source = match answer {
+            AccessAnswer::Deny => return (1, HashMap::new()),
+            AccessAnswer::Hold => {
+                let (closed, wait) = oneshot::channel();
+                let request = FakeAccessRequest {
+                    state: Arc::clone(&self.0),
+                    handle: handle.to_string(),
+                    closed: StdMutex::new(Some(closed)),
+                };
+                server.at(&handle, request).await.unwrap();
+                let _ = wait.await;
+                return (2, HashMap::new());
+            }
+            AccessAnswer::Allow => None,
+            AccessAnswer::AllowSource(source) => Some(source),
+        };
+        let picked: Vec<(String, String)> = choices
+            .into_iter()
+            .map(|(id, _, _, initial)| {
+                let value = source
+                    .filter(|_| id == "source")
+                    .map_or(initial, str::to_string);
+                (id, value)
+            })
+            .collect();
+        let mut results = HashMap::new();
+        if !picked.is_empty() {
+            results.insert(
+                "choices".to_string(),
+                OwnedVariant::try_from(Variant::from(picked)).unwrap(),
+            );
+        }
+        (0, results)
+    }
+}
+
+/// The `Request` behind a held fake Access dialog.
+struct FakeAccessRequest {
+    state: Arc<StdMutex<AccessState>>,
+    handle: String,
+    closed: StdMutex<Option<oneshot::Sender<()>>>,
+}
+
+#[zbus::interface(name = "org.freedesktop.impl.portal.Request")]
+impl FakeAccessRequest {
+    fn close(&self) {
+        self.state.lock().unwrap().closed.push(self.handle.clone());
+        if let Some(closed) = self.closed.lock().unwrap().take() {
+            let _ = closed.send(());
+        }
+    }
+}
+
 /// The portal interfaces served on a private bus, with mock backends.
 struct Portal {
     /// The portal's own connection.
@@ -232,8 +354,10 @@ struct Portal {
     resources: SessionResources,
     pending_writes: super::PendingWrites,
     recorded: Recorded,
+    access: FakeAccess,
     address: String,
     // Declared last so the connections above close before the daemon dies.
+    _access_connection: Connection,
     _bus: Bus,
 }
 
@@ -289,13 +413,23 @@ impl Portal {
             .await
             .unwrap();
 
+        let access = FakeAccess::default();
+        let access_connection = zbus::connection::Builder::address(bus.address.as_str())
+            .name("org.freedesktop.impl.portal.desktop.gtk")
+            .serve_at(PATH, access.clone())
+            .build()
+            .await
+            .unwrap();
+
         Some(Self {
             server,
             session_manager,
             resources,
             pending_writes,
             recorded,
+            access,
             address: bus.address.clone(),
+            _access_connection: access_connection,
             _bus: bus,
         })
     }
@@ -372,6 +506,18 @@ impl Portal {
                 picker: picker.map(str::to_string),
                 auto_select,
             });
+    }
+
+    /// Name the service RemoteDesktop.Start asks for consent.
+    async fn set_access_service(&self, service: &str) {
+        self.server
+            .object_server()
+            .interface::<_, RemoteDesktopInterface>(PATH)
+            .await
+            .unwrap()
+            .get_mut()
+            .await
+            .set_access_service(super::consent::AccessService::parse(Some(service)));
     }
 
     async fn session_exists(&self, session: &str) -> bool {
@@ -497,14 +643,18 @@ async fn started_remote_desktop(owner: &Connection, tag: &str) -> String {
 async fn started_with_stream(portal: &Portal, owner: &Connection, tag: &str) -> String {
     let session = create_remote_desktop(owner, tag).await;
     select_devices(owner, &session, tag).await;
-    portal
-        .session_manager
-        .lock()
-        .await
-        .get_session_mut(&path(&session))
-        .unwrap()
-        .select_sources(vec![test_source(1, "eDP-1")])
-        .unwrap();
+    {
+        let sources = vec![test_source(1, "eDP-1")];
+        let mut manager = portal.session_manager.lock().await;
+        manager
+            .get_session_mut(&path(&session))
+            .unwrap()
+            .select_sources(sources.clone())
+            .unwrap();
+        manager
+            .set_source_offer(&path(&session), SourceOffer::chosen(sources, false))
+            .unwrap();
+    }
     let reply = call(
         owner,
         PATH,
@@ -1203,4 +1353,217 @@ async fn connect_to_eis_answers() {
         // The session manager must be free again.
         assert!(portal.session_exists(&session).await);
     }
+}
+
+/// Call `Start` on `owner`'s RemoteDesktop session.
+async fn remote_desktop_start(
+    owner: &Connection,
+    session: &str,
+    tag: &str,
+) -> zbus::Result<zbus::Message> {
+    let request = format!("/org/freedesktop/portal/desktop/request/test/{tag}_s");
+    call(
+        owner,
+        PATH,
+        REMOTE_DESKTOP,
+        "Start",
+        &(path(&request), path(session), APP_ID, "", no_options()),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn start_fails_closed_without_the_configured_access_dialog() {
+    let Some(portal) = Portal::start().await else {
+        return;
+    };
+    let owner = portal.client().await;
+    portal
+        .set_access_service("org.example.NoAccessDialog")
+        .await;
+    let session = create_remote_desktop(&owner, "no_dialog").await;
+    select_devices(&owner, &session, "no_dialog").await;
+
+    let started = remote_desktop_start(&owner, &session, "no_dialog").await;
+    assert!(error_name(&started).is_some());
+    // The fake gtk dialog would have allowed it; it was never asked.
+    assert!(portal.access.asked().is_empty());
+    let body = (path(&session), no_options(), 1.0f64, 1.0f64);
+    let refused = call(&owner, PATH, REMOTE_DESKTOP, "NotifyPointerMotion", &body).await;
+    assert!(error_name(&refused).is_some());
+    assert!(portal.recorded.injected.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn input_only_session_asks_first_and_denial_grants_nothing() {
+    let Some(portal) = Portal::start().await else {
+        return;
+    };
+    let owner = portal.client().await;
+    portal.access.answer(AccessAnswer::Deny);
+    let session = create_remote_desktop(&owner, "deny").await;
+    select_devices(&owner, &session, "deny").await;
+
+    let reply = remote_desktop_start(&owner, &session, "deny")
+        .await
+        .unwrap();
+    assert_eq!(response_code(&reply), 1);
+    let asked = portal.access.asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].1, "Allow remote control?");
+    assert!(asked[0].2.is_empty());
+
+    let body = (path(&session), no_options(), 1.0f64, 1.0f64);
+    let refused = call(&owner, PATH, REMOTE_DESKTOP, "NotifyPointerMotion", &body).await;
+    assert!(error_name(&refused).is_some());
+    assert!(portal.recorded.injected.lock().unwrap().is_empty());
+
+    // Allowing starts the same kind of session, and input then reaches it.
+    portal.access.answer(AccessAnswer::Allow);
+    let session = create_remote_desktop(&owner, "allow").await;
+    select_devices(&owner, &session, "allow").await;
+    let reply = remote_desktop_start(&owner, &session, "allow")
+        .await
+        .unwrap();
+    assert_eq!(response_code(&reply), 0);
+    let body = (path(&session), no_options(), 1.0f64, 1.0f64);
+    let allowed = call(&owner, PATH, REMOTE_DESKTOP, "NotifyPointerMotion", &body).await;
+    assert_eq!(error_name(&allowed), None);
+    assert_eq!(portal.recorded.injected.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn screen_cast_without_picker_captures_only_what_the_dialog_allowed() {
+    let Some(portal) = Portal::start().await else {
+        return;
+    };
+    let owner = portal.client().await;
+    let captures = || *portal.recorded.captures_created.lock().unwrap();
+    portal.set_source_selection(None, AutoSelect::First).await;
+
+    portal.access.answer(AccessAnswer::Deny);
+    let (session, code) = screen_cast_select(&owner, "sc_deny", APP_ID, no_options()).await;
+    assert_eq!(code, 0);
+    let reply = call(
+        &owner,
+        PATH,
+        SCREEN_CAST,
+        "Start",
+        &(
+            path("/org/freedesktop/portal/desktop/request/test/sc_deny_st"),
+            path(&session),
+            APP_ID,
+            "",
+            no_options(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response_code(&reply), 1);
+    assert_eq!(captures(), 0);
+
+    // Every output is offered, and the one chosen in the dialog is captured.
+    portal.access.answer(AccessAnswer::AllowSource("source_1"));
+    let (session, code) = screen_cast_select(&owner, "sc_pick", APP_ID, no_options()).await;
+    assert_eq!(code, 0);
+    screen_cast_start(&owner, &session, "sc_pick", APP_ID).await;
+    let asked = portal.access.asked();
+    let (_, title, choices) = asked.last().unwrap();
+    assert_eq!(title, "Allow screen sharing?");
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].2.len(), 2);
+    assert_eq!(selected_source_names(&portal, &session).await, ["HDMI-A-1"]);
+    assert_eq!(captures(), 1);
+}
+
+#[tokio::test]
+async fn closing_the_session_or_its_request_dismisses_a_pending_dialog() {
+    let Some(portal) = Portal::start().await else {
+        return;
+    };
+    let owner = portal.client().await;
+    portal.access.answer(AccessAnswer::Hold);
+    for (round, tag) in ["pending", "pending_request"].into_iter().enumerate() {
+        let session = create_remote_desktop(&owner, tag).await;
+        select_devices(&owner, &session, tag).await;
+        let start = {
+            let owner = owner.clone();
+            let session = session.clone();
+            tokio::spawn(async move { remote_desktop_start(&owner, &session, tag).await })
+        };
+        for _ in 0..100 {
+            if portal.access.asked().len() > round {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(portal.access.asked().len(), round + 1);
+
+        let request = format!("/org/freedesktop/portal/desktop/request/test/{tag}_s");
+        let closed = if round == 0 {
+            call(&owner, &session, SESSION, "Close", &()).await
+        } else {
+            call(&owner, &request, REQUEST, "Close", &()).await
+        };
+        assert_eq!(error_name(&closed), None);
+        let reply = start.await.unwrap().unwrap();
+        assert_eq!(response_code(&reply), 1);
+        for _ in 0..100 {
+            if portal.access.closed().len() > round {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(portal.access.closed().get(round), Some(&request));
+        assert!(!portal.session_exists(&session).await);
+    }
+    assert!(portal.recorded.injected.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn screen_cast_start_cannot_grant_remote_desktop_devices() {
+    let Some(portal) = Portal::start().await else {
+        return;
+    };
+    let owner = portal.client().await;
+    portal.set_source_selection(None, AutoSelect::First).await;
+    let session = create_remote_desktop(&owner, "sc_rd").await;
+    select_devices(&owner, &session, "sc_rd").await;
+    let reply = call(
+        &owner,
+        PATH,
+        SCREEN_CAST,
+        "SelectSources",
+        &(
+            path("/org/freedesktop/portal/desktop/request/test/sc_rd_ss"),
+            path(&session),
+            APP_ID,
+            no_options(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response_code(&reply), 0);
+
+    let started = call(
+        &owner,
+        PATH,
+        SCREEN_CAST,
+        "Start",
+        &(
+            path("/org/freedesktop/portal/desktop/request/test/sc_rd_st"),
+            path(&session),
+            APP_ID,
+            "",
+            no_options(),
+        ),
+    )
+    .await;
+    assert!(error_name(&started).is_some());
+    assert!(portal.access.asked().is_empty());
+    assert_eq!(*portal.recorded.captures_created.lock().unwrap(), 0);
+    let body = (path(&session), no_options(), 1.0f64, 1.0f64);
+    let refused = call(&owner, PATH, REMOTE_DESKTOP, "NotifyPointerMotion", &body).await;
+    assert!(error_name(&refused).is_some());
+    assert!(portal.recorded.injected.lock().unwrap().is_empty());
 }

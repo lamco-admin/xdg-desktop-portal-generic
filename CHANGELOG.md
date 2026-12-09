@@ -104,6 +104,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ext-image-copy-capture-v1`, only the first request recorded when it was sent, so the value
   grew for as long as the capture ran.
 
+### Security
+
+- **ScreenCast and RemoteDesktop ask the user before a session starts.**
+  A RemoteDesktop session that selected only devices started without any
+  prompt, so any client on the session bus got keyboard and pointer control
+  through the frontend. With no source picker, a screen cast captured the
+  first output without asking, and a restore token or a picker's choice was
+  treated as consent. `Start` on either interface now shows an Access
+  dialog, naming the application, the outputs
+  offered and the devices requested, before it creates a capture or an input
+  context. Denying or dismissing it cancels the request; closing the session
+  or the request closes the dialog. Only what the dialog allowed is captured.
+- **`ScreenCast.Start` refuses a session with selected devices.** Its dialog
+  asks about the screen only, so it can't start a RemoteDesktop session whose
+  devices the user was never asked about.
+
+### Upgrading from 3.1
+
+- `Start` needs an Access dialog on the session bus: xdg-desktop-portal-gtk
+  by default, or the backend named by the new `XDP_GENERIC_ACCESS_SERVICE`,
+  such as `org.freedesktop.impl.portal.desktop.cosmic`. Without one, `Start`
+  fails instead of starting unprompted.
+- With no source picker, the dialog offers every output, the first
+  preselected; `XDP_GENERIC_AUTO_SELECT=none` still cancels instead.
+
 ## [3.1.1] - 2026-12-13
 
 ### Fixed

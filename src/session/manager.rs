@@ -6,10 +6,14 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use tokio::sync::watch;
 use zbus::ObjectPath;
 
 use super::state::{PersistMode, Session};
-use crate::error::{PortalError, Result};
+use crate::{
+    error::{PortalError, Result},
+    types::SourceInfo,
+};
 
 /// Default maximum sessions per application.
 const DEFAULT_MAX_SESSIONS_PER_APP: usize = 10;
@@ -38,6 +42,37 @@ struct RestoreGrant {
     app_id: String,
     output_names: Vec<String>,
     expires_at: SystemTime,
+}
+
+/// The sources `Start` asks the user to authorize for a session.
+#[derive(Debug, Clone)]
+pub(crate) struct SourceOffer {
+    /// Sources the consent dialog offers.
+    pub(crate) sources: Vec<SourceInfo>,
+    /// Whether more than one source may be chosen.
+    pub(crate) multiple: bool,
+    /// Whether every offered source starts out chosen. Otherwise only the
+    /// first one does.
+    pub(crate) preselect_all: bool,
+}
+
+impl SourceOffer {
+    /// Offer exactly `sources`, as chosen by a picker or a restore grant.
+    pub(crate) fn chosen(sources: Vec<SourceInfo>, multiple: bool) -> Self {
+        Self {
+            sources,
+            multiple,
+            preselect_all: true,
+        }
+    }
+}
+
+/// What a session's authorization needs beyond the public [`Session`].
+struct Authorization {
+    offer: Option<SourceOffer>,
+    /// Never sent on. Dropped with the session, which ends any consent
+    /// dialog still waiting for it.
+    lifetime: watch::Sender<()>,
 }
 
 /// Counter for generating unique session IDs.
@@ -75,6 +110,8 @@ pub struct SessionManager {
     selection_owner: Option<String>,
     /// Restore grants this backend issued, keyed by token.
     restore_grants: HashMap<String, RestoreGrant>,
+    /// Authorization state of each session in `sessions`, by handle.
+    authorizations: HashMap<String, Authorization>,
     /// Configuration.
     config: SessionManagerConfig,
 }
@@ -92,6 +129,7 @@ impl SessionManager {
             app_session_count: HashMap::new(),
             selection_owner: None,
             restore_grants: HashMap::new(),
+            authorizations: HashMap::new(),
             config,
         }
     }
@@ -158,6 +196,13 @@ impl SessionManager {
         *self.app_session_count.entry(app_id).or_insert(0) += 1;
 
         // Insert and return
+        self.authorizations.insert(
+            handle_str.clone(),
+            Authorization {
+                offer: None,
+                lifetime: watch::channel(()).0,
+            },
+        );
         self.sessions.insert(handle_str.clone(), session);
         // Entry was just inserted on the line above.
         #[expect(clippy::expect_used, reason = "key was just inserted")]
@@ -256,10 +301,53 @@ impl SessionManager {
         Ok(session)
     }
 
+    /// Record the sources `Start` will ask the user to authorize.
+    ///
+    /// # Errors
+    ///
+    /// [`PortalError::SessionNotFound`] if there is no such session.
+    pub(crate) fn set_source_offer(
+        &mut self,
+        session_handle: &ObjectPath<'_>,
+        offer: SourceOffer,
+    ) -> Result<()> {
+        let authorization = self
+            .authorizations
+            .get_mut(session_handle.as_str())
+            .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
+        authorization.offer = Some(offer);
+        Ok(())
+    }
+
+    /// The sources recorded by [`Self::set_source_offer`], if any.
+    pub(crate) fn source_offer(&self, session_handle: &ObjectPath<'_>) -> Option<SourceOffer> {
+        self.authorizations
+            .get(session_handle.as_str())?
+            .offer
+            .clone()
+    }
+
+    /// A receiver whose sender is dropped when the session is removed, for
+    /// ending work that waits on the user.
+    ///
+    /// # Errors
+    ///
+    /// [`PortalError::SessionNotFound`] if there is no such session.
+    pub(crate) fn session_lifetime(
+        &self,
+        session_handle: &ObjectPath<'_>,
+    ) -> Result<watch::Receiver<()>> {
+        self.authorizations
+            .get(session_handle.as_str())
+            .map(|authorization| authorization.lifetime.subscribe())
+            .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))
+    }
+
     /// Take a session out of the manager, keeping the per-app counts and
     /// the selection owner consistent, and mark it closed.
     fn remove_session(&mut self, handle: &str) -> Option<Session> {
         let mut session = self.sessions.remove(handle)?;
+        self.authorizations.remove(handle);
         if let Some(count) = self.app_session_count.get_mut(&session.app_id) {
             *count = count.saturating_sub(1);
             if *count == 0 {

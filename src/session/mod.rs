@@ -6,6 +6,7 @@
 mod manager;
 mod state;
 
+pub(crate) use manager::SourceOffer;
 pub use manager::{
     PERSISTENT_RESTORE_GRANT_LIFETIME, SessionManager, SessionManagerConfig,
     TRANSIENT_RESTORE_GRANT_LIFETIME,

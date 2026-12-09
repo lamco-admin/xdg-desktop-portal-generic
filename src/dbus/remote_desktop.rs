@@ -17,7 +17,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use zbus::{Fd, ObjectPath, OwnedVariant, Variant, interface};
 
 use super::{Response, empty_results, get_option_bool, get_option_u32};
@@ -28,7 +28,7 @@ use crate::{
         capture::CaptureBackend,
         input::{EVDEV_KEY_CNT, InputBackend, InputProtocol},
     },
-    session::{PersistMode, SessionManager},
+    session::{PersistMode, SessionManager, SourceOffer},
     types::{
         ButtonState, CursorMode, DeviceTypes, InputEvent, KeyState, KeyboardEvent, PointerEvent,
         ScrollAxis, StreamInfo, TouchEvent,
@@ -76,10 +76,14 @@ pub struct RemoteDesktopInterface {
     pipewire_manager: Arc<PipeWireManager>,
     /// Available protocols for capability queries.
     available_protocols: AvailableProtocols,
+    /// Whose Access dialog asks before a session starts.
+    access_service: super::consent::AccessService,
 }
 
 impl RemoteDesktopInterface {
     /// Create a new `RemoteDesktop` interface.
+    ///
+    /// Reads `XDP_GENERIC_ACCESS_SERVICE` from the environment.
     pub fn new(
         session_manager: Arc<Mutex<SessionManager>>,
         input_backend: Arc<Mutex<Box<dyn InputBackend>>>,
@@ -93,7 +97,14 @@ impl RemoteDesktopInterface {
             capture_backend,
             pipewire_manager,
             available_protocols,
+            access_service: super::consent::AccessService::from_env(),
         }
+    }
+
+    /// Replace the Access service read at construction.
+    #[cfg(test)]
+    pub(crate) fn set_access_service(&mut self, service: super::consent::AccessService) {
+        self.access_service = service;
     }
 
     /// The backends this interface's sessions hold resources in.
@@ -245,6 +256,60 @@ impl RemoteDesktopInterface {
         );
         results
     }
+
+    /// Refuse a second Start, or one on a session that can't start, before
+    /// creating anything: a refused Start must not leave a capture running.
+    fn check_can_start(session: &crate::session::Session) -> zbus::fdo::Result<()> {
+        if session.can_start() {
+            return Ok(());
+        }
+        Err(PortalError::InvalidState {
+            expected: "Init with devices or sources selected".to_string(),
+            actual: session.state.to_string(),
+        }
+        .into())
+    }
+
+    /// What `Start` must ask the user to allow, for a session that can start.
+    fn pending_consent(
+        manager: &SessionManager,
+        session_handle: &ObjectPath<'_>,
+        app_id: &str,
+        sender: &str,
+    ) -> zbus::fdo::Result<(Option<SourceOffer>, DeviceTypes, watch::Receiver<()>)> {
+        manager.validate_session(session_handle, app_id, sender)?;
+        let session = manager
+            .get_session(session_handle)
+            .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
+        Self::check_can_start(session)?;
+        let offer = if session.sources_selected {
+            Some(manager.source_offer(session_handle).ok_or_else(|| {
+                zbus::fdo::Error::Failed("Selected sources have no offer".to_string())
+            })?)
+        } else {
+            None
+        };
+        let lifetime = manager.session_lifetime(session_handle)?;
+        Ok((offer, session.device_types, lifetime))
+    }
+
+    /// `Start` results: the granted devices, streams and clipboard state.
+    fn start_results(
+        device_bits: u32,
+        streams: &[StreamInfo],
+        clipboard_enabled: bool,
+    ) -> HashMap<String, OwnedVariant> {
+        let mut results = if streams.is_empty() {
+            HashMap::new()
+        } else {
+            Self::build_stream_results(streams)
+        };
+        results.insert("devices".to_string(), OwnedVariant::from(device_bits));
+        if clipboard_enabled {
+            results.insert("clipboard_enabled".to_string(), OwnedVariant::from(true));
+        }
+        results
+    }
 }
 
 #[interface(
@@ -391,7 +456,8 @@ impl RemoteDesktopInterface {
     #[zbus(name = "Start")]
     #[expect(
         clippy::too_many_arguments,
-        reason = "D-Bus method signature requires all parameters"
+        clippy::too_many_lines,
+        reason = "D-Bus method signature; consent, capture and rollback form one transaction"
     )]
     async fn start(
         &self,
@@ -402,8 +468,9 @@ impl RemoteDesktopInterface {
         options: HashMap<String, OwnedVariant>,
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(object_server)] server: &zbus::ObjectServer,
+        #[zbus(connection)] connection: &zbus::Connection,
     ) -> zbus::fdo::Result<(u32, HashMap<String, OwnedVariant>)> {
-        let _ = (parent_window, &options);
+        let _ = &options;
         let sender = header
             .sender()
             .ok_or_else(|| zbus::fdo::Error::Failed("Missing sender".to_string()))?
@@ -425,21 +492,43 @@ impl RemoteDesktopInterface {
         );
         let request = super::RequestGuard::register(server, &handle, request_iface).await?;
 
+        // Ask the user before creating anything, without holding the session
+        // manager: closing the session while the dialog is open dismisses it.
+        let (offer, devices, lifetime) = {
+            let manager = self.session_manager.lock().await;
+            Self::pending_consent(&manager, &session_handle, app_id, &sender)?
+        };
+        let consent = super::consent::request_access(
+            connection,
+            &self.access_service,
+            &handle,
+            app_id,
+            parent_window,
+            offer.as_ref(),
+            devices,
+            lifetime,
+        );
+        let Some(granted) = consent.await? else {
+            tracing::info!(session_id = %session_handle, "Remote desktop access was not allowed");
+            request.finish().await;
+            return Ok((Response::Cancelled.to_u32(), empty_results()));
+        };
+
         let mut manager = self.session_manager.lock().await;
         manager.validate_session(&session_handle, app_id, &sender)?;
-
         let session = manager
             .get_session_mut(&session_handle)
             .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
-
-        // Refuse a second Start, or one on a session that can't start, before
-        // creating anything: a refused Start must not leave a capture running.
-        if !session.can_start() {
-            return Err(PortalError::InvalidState {
-                expected: "Init with devices or sources selected".to_string(),
-                actual: session.state.to_string(),
-            }
-            .into());
+        // Another Start may have run, or other devices been selected, while
+        // the dialog was open.
+        Self::check_can_start(session)?;
+        if session.device_types != devices {
+            return Err(zbus::fdo::Error::Failed(
+                "Devices changed while access was being asked for".to_string(),
+            ));
+        }
+        if session.sources_selected {
+            session.sources = granted;
         }
 
         let device_types = session.device_types;
@@ -471,21 +560,7 @@ impl RemoteDesktopInterface {
         self.prepare_input(session_handle.as_str(), &streams, device_types)
             .await;
 
-        let mut results = HashMap::new();
-        results.insert("devices".to_string(), OwnedVariant::from(device_bits));
-
-        // Include streams in response for combined RemoteDesktop+ScreenCast sessions
-        if !streams.is_empty() {
-            let stream_results = Self::build_stream_results(&streams);
-            for (key, value) in stream_results {
-                results.insert(key, value);
-            }
-        }
-
-        // Include clipboard state
-        if clipboard_enabled {
-            results.insert("clipboard_enabled".to_string(), OwnedVariant::from(true));
-        }
+        let mut results = Self::start_results(device_bits, &streams, clipboard_enabled);
 
         // If persist_mode is set, record the source selection as a restore
         // grant and hand back its token as restore_data.

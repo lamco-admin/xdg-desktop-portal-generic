@@ -11,6 +11,7 @@
 #[cfg(test)]
 mod bus_tests;
 mod clipboard;
+mod consent;
 mod input_capture;
 mod remote_desktop;
 mod request;
