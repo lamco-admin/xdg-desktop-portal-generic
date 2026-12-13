@@ -89,6 +89,7 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-scanner = "0.31"
 
 # PipeWire (screen capture)
 pipewire = "0.10"
@@ -126,6 +127,7 @@ evdev = { version = "0.13", optional = true }
 uinput = ["dep:evdev"]
 
 [dev-dependencies]
+wayland-server = "0.31"
 tempfile = "3.8"
 # MetaVideoTransform, for reading back what the PipeWire stream writes
 libspa = { version = "0.10", features = ["v0_3_62"] }

@@ -18,6 +18,7 @@ pub mod ext_capture;
 pub mod globals;
 pub mod input_capture;
 pub mod screencopy;
+pub mod transient_output;
 
 use std::{
     os::unix::io::{AsFd, AsRawFd},
@@ -32,6 +33,10 @@ use std::{
 pub use dispatch::{OutputInfo, WaylandState};
 pub use globals::AvailableProtocols;
 pub use input_capture::{CachedKeymap, InputCaptureActivationEvent, InputCaptureBarrierState};
+pub use transient_output::{
+    ExtTransientOutputManagerV1, ExtTransientOutputV1, TransientOutputConfig,
+    TransientOutputResult, TransientOutputState,
+};
 use wayland_client::{
     Connection, EventQueue, QueueHandle,
     globals::{GlobalList, registry_queue_init},
@@ -106,6 +111,27 @@ pub enum CaptureCommand {
         /// PipeWire node ID of the stream to stop.
         node_id: u32,
     },
+    /// Create a transient virtual output via `ext_transient_output_manager_v1`.
+    CreateTransientOutput {
+        /// Initial double-buffered output configuration.
+        config: TransientOutputConfig,
+        /// Channel receiving `Ok(wl_output_global_name)` or an error message.
+        reply: mpsc::Sender<std::result::Result<u32, String>>,
+    },
+    /// Reconfigure an existing transient virtual output.
+    ReconfigureTransientOutput {
+        /// `wl_output` global name returned by `CreateTransientOutput`.
+        global_name: u32,
+        /// New double-buffered output configuration.
+        config: TransientOutputConfig,
+        /// Channel receiving `Ok(())` on `ack_commit` or an error on `nack_commit`.
+        reply: mpsc::Sender<std::result::Result<(), String>>,
+    },
+    /// Destroy an existing transient virtual output.
+    DestroyTransientOutput {
+        /// `wl_output` global name to destroy.
+        global_name: u32,
+    },
     /// Capture a single screenshot frame (one-shot, no PipeWire stream).
     CaptureScreenshot {
         /// wl_output global name identifying the output.
@@ -134,6 +160,23 @@ impl std::fmt::Debug for CaptureCommand {
             Self::StopCapture { node_id } => f
                 .debug_struct("StopCapture")
                 .field("node_id", node_id)
+                .finish(),
+            CaptureCommand::CreateTransientOutput { config, .. } => f
+                .debug_struct("CreateTransientOutput")
+                .field("config", config)
+                .finish(),
+            CaptureCommand::ReconfigureTransientOutput {
+                global_name,
+                config,
+                ..
+            } => f
+                .debug_struct("ReconfigureTransientOutput")
+                .field("global_name", global_name)
+                .field("config", config)
+                .finish(),
+            CaptureCommand::DestroyTransientOutput { global_name } => f
+                .debug_struct("DestroyTransientOutput")
+                .field("global_name", global_name)
                 .finish(),
             Self::CaptureScreenshot {
                 output_global_name, ..
@@ -375,6 +418,18 @@ impl WaylandConnection {
             }
             Err(e) => {
                 tracing::debug!("zwp_virtual_keyboard_manager_v1 not available: {}", e);
+            }
+        }
+
+        // === Virtual outputs (ext-transient-output-v1) ===
+        match globals.bind::<ExtTransientOutputManagerV1, _, _>(qh, 1..=1, ()) {
+            Ok(manager) => {
+                tracing::debug!("Bound ext_transient_output_manager_v1");
+                state.transient_output.manager = Some(manager);
+                protocols.ext_transient_output = true;
+            }
+            Err(e) => {
+                tracing::debug!("ext_transient_output_manager_v1 not available: {}", e);
             }
         }
 
@@ -916,6 +971,10 @@ impl WaylandConnection {
     ///
     /// Routes to ext-image-copy-capture when available, falling back to
     /// wlr-screencopy.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "command dispatch across capture, screenshot, and transient output"
+    )]
     fn process_capture_commands(&mut self, capture_rx: &mpsc::Receiver<CaptureCommand>) {
         let use_ext = self.has_ext_capture() && !self.force_wlr_screencopy;
 
@@ -971,6 +1030,23 @@ impl WaylandConnection {
                     } else {
                         self.state.screencopy.stop_capture(node_id);
                     }
+                }
+                CaptureCommand::CreateTransientOutput { config, reply } => {
+                    self.state
+                        .transient_output
+                        .create_output(&config, &self.queue_handle, reply);
+                }
+                CaptureCommand::ReconfigureTransientOutput {
+                    global_name,
+                    config,
+                    reply,
+                } => {
+                    self.state
+                        .transient_output
+                        .reconfigure_output(global_name, &config, reply);
+                }
+                CaptureCommand::DestroyTransientOutput { global_name } => {
+                    self.state.transient_output.destroy_output(global_name);
                 }
                 CaptureCommand::CaptureScreenshot {
                     output_global_name,

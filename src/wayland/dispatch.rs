@@ -69,6 +69,10 @@ use super::{
     ext_capture::ExtCaptureState,
     input_capture::{CachedKeymap, InputCaptureBarrierState},
     screencopy::ScreencopyState,
+    transient_output::{
+        ExtTransientOutputManagerV1, ExtTransientOutputV1, TransientOutputState,
+        ext_transient_output_v1,
+    },
 };
 use crate::types::{InputCaptureZone, SourceInfo};
 
@@ -186,6 +190,8 @@ pub struct WaylandState {
     pub screencopy: ScreencopyState,
     /// ext-image-copy-capture state (preferred protocol).
     pub ext_capture: ExtCaptureState,
+    /// ext-transient-output-v1 state (virtual output creation/reconfiguration).
+    pub transient_output: TransientOutputState,
 
     // === InputCapture ===
     /// wl_compositor, used to create barrier surfaces.
@@ -1148,6 +1154,34 @@ impl Dispatch<ZwlrLayerSurfaceV1, (String, u32)> for WaylandState {
             }
             _ => {}
         }
+    }
+}
+
+// === ext-transient-output-v1 Dispatch ===
+
+impl Dispatch<ExtTransientOutputManagerV1, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtTransientOutputManagerV1,
+        _event: <ExtTransientOutputManagerV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        // Manager has no events.
+    }
+}
+
+impl Dispatch<ExtTransientOutputV1, u64> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtTransientOutputV1,
+        event: ext_transient_output_v1::Event,
+        data: &u64,
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        state.transient_output.handle_event(*data, &event);
     }
 }
 

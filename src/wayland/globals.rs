@@ -15,6 +15,8 @@ pub struct AvailableProtocols {
     pub ext_image_copy_capture: bool,
     /// wlr-screencopy-unstable-v1 (fallback).
     pub wlr_screencopy: bool,
+    /// ext-transient-output-v1 (virtual outputs, wayland-protocols MR !546).
+    pub ext_transient_output: bool,
 
     // === Input ===
     /// wlr-virtual-pointer-v1.
@@ -86,6 +88,10 @@ impl AvailableProtocols {
             "  Capture: ext-image-copy-capture={}, wlr-screencopy={}",
             self.ext_image_copy_capture,
             self.wlr_screencopy
+        );
+        tracing::info!(
+            "  Virtual outputs: ext-transient-output={}",
+            self.ext_transient_output
         );
         tracing::info!(
             "  Input: wlr-virtual-pointer={}, zwp-virtual-keyboard={}",
