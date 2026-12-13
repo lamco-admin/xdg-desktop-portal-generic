@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.1] - 2026-12-13
+
+### Fixed
+
+- **`CreateTransientOutput` waits for the new `wl_output` metadata before replying.** On a live
+  compositor (`wlroots!5490`), `ext_transient_output_v1.created` and `ack_commit` arrive before the
+  new `wl_output` global finishes `wl_output.done` and `zxdg_output_v1.logical_position`. The event
+  loop now defers the create reply until the output is bound and published in `SharedWaylandState`
+  (with a 500 ms fallback), eliminating races when callers immediately query output geometry or
+  start capture.
+- **Virtual `ScreenCast` streams report the transient output's real name, position, and size.**
+  `ExtCaptureBackend` and `WlrCaptureBackend` now query the newly bound `wl_output` via
+  `CaptureCommand::QueryOutputInfo` instead of copying the synthetic `virtual-monitor` placeholder
+  at `(0, 0)`, which previously caused `use_logical_sizes` to overwrite the virtual stream's size
+  with whatever output sat at `(0, 0)`.
+
 ## [3.1.0] - 2026-12-12
 
 ### Added

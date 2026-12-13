@@ -1392,7 +1392,7 @@ SOFTWARE.
 ## MIT License
 
 Used by:
-- xdg-desktop-portal-generic 3.1.0
+- xdg-desktop-portal-generic 3.1.1
 - lamco-data-control 1.0.2
 
 ```
