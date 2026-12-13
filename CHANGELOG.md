@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-12
+
+### Added
+
+- **`ext-transient-output-v1` client and portal support.** Bundles the `ext-transient-output-v1`
+  protocol XML (from `wayland-protocols!546`), generates `wayland-scanner` client bindings, binds
+  the manager global, and re-exports `TransientOutputConfig`, `TransientOutputResult`, and
+  `TransientOutputState` at the crate root alongside `CaptureCommand::{CreateTransientOutput,
+  ReconfigureTransientOutput, DestroyTransientOutput}` for library embedders. On the standalone
+  D-Bus portal side, `ExtCaptureBackend` and `WlrCaptureBackend` advertise `SourceType::Virtual`
+  when the compositor exposes `ext_transient_output_manager_v1` and create and destroy transient
+  outputs for virtual ScreenCast streams. Verified with unit tests and an in-process
+  `wayland-server` wire lifecycle test.
+
 ### Fixed
 
 - **An absolute pointer position lands on the shared output.** The wlr virtual pointer spans every
