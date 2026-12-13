@@ -109,6 +109,8 @@ pub struct OutputInfo {
     pub scale: i32,
     /// Whether this output info has received a 'done' event.
     pub done: bool,
+    /// Whether `zxdg_output_v1.logical_position` has been received.
+    pub xdg_position_received: bool,
 }
 
 impl Default for OutputInfo {
@@ -126,6 +128,7 @@ impl Default for OutputInfo {
             y: 0,
             scale: 1,
             done: false,
+            xdg_position_received: false,
         }
     }
 }
@@ -636,6 +639,7 @@ impl Dispatch<ZxdgOutputV1, Arc<Mutex<OutputInfo>>> for WaylandState {
         {
             info.x = x;
             info.y = y;
+            info.xdg_position_received = true;
         }
     }
 }

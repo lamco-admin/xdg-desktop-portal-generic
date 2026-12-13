@@ -227,7 +227,7 @@ pub(super) fn virtual_monitor_source() -> SourceInfo {
 pub(super) fn create_transient_output_via_channel(
     capture_tx: &mpsc::Sender<CaptureCommand>,
     source: &SourceInfo,
-) -> Result<u32> {
+) -> Result<(u32, Option<SourceInfo>)> {
     let width = i32::try_from(source.width).map_err(|_| {
         crate::error::PortalError::Wayland("Virtual output width exceeds i32::MAX".to_string())
     })?;
@@ -255,7 +255,24 @@ pub(super) fn create_transient_output_via_channel(
             crate::error::PortalError::Wayland(format!("Failed to request transient output: {e}"))
         })?;
     match reply_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(Ok(global_name)) => Ok(global_name),
+        Ok(Ok(global_name)) => {
+            let (info_tx, info_rx) = mpsc::channel();
+            let resolved = if capture_tx
+                .send(CaptureCommand::QueryOutputInfo {
+                    global_name,
+                    reply: info_tx,
+                })
+                .is_ok()
+            {
+                info_rx
+                    .recv_timeout(std::time::Duration::from_secs(1))
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            Ok((global_name, resolved))
+        }
         Ok(Err(msg)) => Err(crate::error::PortalError::Wayland(msg)),
         Err(e) => Err(crate::error::PortalError::Wayland(format!(
             "Timed out waiting for transient output creation: {e}"

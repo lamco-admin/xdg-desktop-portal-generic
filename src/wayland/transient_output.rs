@@ -5,7 +5,11 @@
 //! on compositors that expose `ext_transient_output_manager_v1` (e.g., wlroots !5490,
 //! COSMIC).
 
-use std::{collections::HashMap, sync::mpsc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
+};
 
 use wayland_client::QueueHandle;
 
@@ -106,6 +110,13 @@ pub enum TransientOutputResult {
     Nacked,
 }
 
+/// Deferred `CreateTransientOutput` reply waiting for `wl_output` metadata.
+struct PendingReadyCreate {
+    global_name: u32,
+    created_at: Instant,
+    reply: mpsc::Sender<Result<u32, String>>,
+}
+
 /// Pending reply channel for an in-flight `commit` on a transient output.
 enum PendingReply {
     Create(mpsc::Sender<Result<u32, String>>),
@@ -136,6 +147,12 @@ pub struct TransientOutputState {
     entries: HashMap<u64, TransientOutputEntry>,
     /// Lookup from `wl_output` global name to local ID for reconfigure/destroy.
     by_global_name: HashMap<u32, u64>,
+    /// When true (the live event loop), delay `CreateTransientOutput` replies until
+    /// the newly created `wl_output` global finishes `wl_output::done` (and
+    /// `zxdg_output_v1.logical_position` when available).
+    pub(crate) defer_create_replies: bool,
+    /// Created outputs waiting for `wl_output` metadata before replying to callers.
+    pending_ready: Vec<PendingReadyCreate>,
 }
 
 impl TransientOutputState {
@@ -242,6 +259,40 @@ impl TransientOutputState {
         false
     }
 
+    /// Complete any deferred `CreateTransientOutput` replies whose `wl_output`
+    /// global has finished its initial `wl_output::done` (and `zxdg_output_v1`
+    /// logical position when available), or whose fallback timeout has elapsed.
+    pub(crate) fn flush_ready_creates(
+        &mut self,
+        outputs: &[(
+            wayland_client::protocol::wl_output::WlOutput,
+            Arc<Mutex<crate::wayland::dispatch::OutputInfo>>,
+        )],
+        has_xdg_output: bool,
+    ) {
+        if self.pending_ready.is_empty() {
+            return;
+        }
+        let mut still_pending = Vec::new();
+        for pending in self.pending_ready.drain(..) {
+            let ready = outputs.iter().any(|(_, info)| {
+                info.lock().is_ok_and(|info| {
+                    info.global_name == pending.global_name
+                        && info.done
+                        && info.width > 0
+                        && info.height > 0
+                        && (!has_xdg_output || info.xdg_position_received)
+                })
+            });
+            if ready || pending.created_at.elapsed() >= Duration::from_millis(500) {
+                let _ = pending.reply.send(Ok(pending.global_name));
+            } else {
+                still_pending.push(pending);
+            }
+        }
+        self.pending_ready = still_pending;
+    }
+
     /// Clean up tracking if the compositor removed the underlying `wl_output` global.
     pub fn on_global_removed(&mut self, global_name: u32) {
         if let Some(id) = self.by_global_name.remove(&global_name)
@@ -285,7 +336,15 @@ impl TransientOutputState {
                             if let Some(global_name) =
                                 entry.pending_created_global.take().or(entry.global_name)
                             {
-                                let _ = tx.send(Ok(global_name));
+                                if self.defer_create_replies {
+                                    self.pending_ready.push(PendingReadyCreate {
+                                        global_name,
+                                        created_at: Instant::now(),
+                                        reply: tx,
+                                    });
+                                } else {
+                                    let _ = tx.send(Ok(global_name));
+                                }
                             } else {
                                 let _ = tx.send(Err(
                                     "ack_commit received without created event".to_string()

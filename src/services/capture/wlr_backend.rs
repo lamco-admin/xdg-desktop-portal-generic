@@ -93,19 +93,22 @@ impl CaptureBackend for WlrCaptureBackend {
         let mut streams = Vec::new();
 
         for source in sources {
-            let (output_global_name, created_transient) =
+            let (output_global_name, effective_source, created_transient) =
                 if source.source_type == SourceType::Virtual {
                     if !self.ext_transient_output {
                         return Err(PortalError::SourceNotFound(source.id));
                     }
-                    let global_name =
+                    let (global_name, resolved) =
                         super::create_transient_output_via_channel(&self.capture_tx, source)?;
-                    (global_name, true)
+                    let mut eff = resolved.unwrap_or_else(|| source.clone());
+                    eff.id = global_name;
+                    eff.source_type = SourceType::Virtual;
+                    (global_name, eff, true)
                 } else {
                     if !self.sources.iter().any(|s| s.id == source.id) {
                         return Err(PortalError::SourceNotFound(source.id));
                     }
-                    (source.id, false)
+                    (source.id, source.clone(), false)
                 };
 
             // Create a real PipeWire stream via the manager
@@ -149,11 +152,11 @@ impl CaptureBackend for WlrCaptureBackend {
                 node_id,
                 serial: stream_ids.serial,
                 source_id: output_global_name,
-                position: (source.x, source.y),
-                size: (source.width, source.height),
-                source_type: source.source_type,
-                mapping_id: Some(format!("output:{}", source.name)),
-                scale: source.scale,
+                position: (effective_source.x, effective_source.y),
+                size: (effective_source.width, effective_source.height),
+                source_type: effective_source.source_type,
+                mapping_id: Some(format!("output:{}", effective_source.name)),
+                scale: effective_source.scale,
                 properties: HashMap::new(),
             };
 

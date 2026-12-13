@@ -132,6 +132,13 @@ pub enum CaptureCommand {
         /// `wl_output` global name to destroy.
         global_name: u32,
     },
+    /// Query the latest compositor `SourceInfo` for a bound `wl_output` global.
+    QueryOutputInfo {
+        /// `wl_output` global name to look up.
+        global_name: u32,
+        /// Channel receiving `Some(SourceInfo)` if bound, or `None`.
+        reply: mpsc::Sender<Option<crate::types::SourceInfo>>,
+    },
     /// Capture a single screenshot frame (one-shot, no PipeWire stream).
     CaptureScreenshot {
         /// wl_output global name identifying the output.
@@ -176,6 +183,10 @@ impl std::fmt::Debug for CaptureCommand {
                 .finish(),
             CaptureCommand::DestroyTransientOutput { global_name } => f
                 .debug_struct("DestroyTransientOutput")
+                .field("global_name", global_name)
+                .finish(),
+            CaptureCommand::QueryOutputInfo { global_name, .. } => f
+                .debug_struct("QueryOutputInfo")
                 .field("global_name", global_name)
                 .finish(),
             Self::CaptureScreenshot {
@@ -832,6 +843,7 @@ impl WaylandConnection {
         capture_rx: mpsc::Receiver<CaptureCommand>,
     ) {
         tracing::info!("Starting Wayland event loop");
+        self.state.transient_output.defer_create_replies = true;
 
         let fd = self.connection.as_fd().as_raw_fd();
 
@@ -915,6 +927,10 @@ impl WaylandConnection {
             match self.event_queue.dispatch_pending(&mut self.state) {
                 Ok(_) => {
                     self.update_shared_state();
+                    self.state.transient_output.flush_ready_creates(
+                        &self.state.outputs,
+                        self.state.xdg_output_manager.is_some(),
+                    );
                 }
                 Err(e) => {
                     tracing::error!("Wayland dispatch error: {}", e);
@@ -1047,6 +1063,30 @@ impl WaylandConnection {
                 }
                 CaptureCommand::DestroyTransientOutput { global_name } => {
                     self.state.transient_output.destroy_output(global_name);
+                }
+                CaptureCommand::QueryOutputInfo { global_name, reply } => {
+                    let info = self.state.outputs.iter().find_map(|(_, info)| {
+                        let guard = info.lock().ok()?;
+                        if guard.global_name != global_name {
+                            return None;
+                        }
+                        Some(crate::types::SourceInfo {
+                            id: guard.global_name,
+                            name: guard
+                                .name
+                                .clone()
+                                .unwrap_or_else(|| format!("output-{global_name}")),
+                            description: guard.description.clone().unwrap_or_default(),
+                            width: guard.width,
+                            height: guard.height,
+                            refresh_rate: guard.refresh,
+                            x: guard.x,
+                            y: guard.y,
+                            scale: guard.scale,
+                            source_type: crate::types::SourceType::Monitor,
+                        })
+                    });
+                    let _ = reply.send(info);
                 }
                 CaptureCommand::CaptureScreenshot {
                     output_global_name,
