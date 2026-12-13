@@ -31,6 +31,10 @@ pub struct WlrCaptureBackend {
     pipewire: Arc<PipeWireManager>,
     /// Command sender for the Wayland event loop (screencopy capture).
     capture_tx: mpsc::Sender<CaptureCommand>,
+    /// Whether the compositor advertises `ext-transient-output-v1`.
+    ext_transient_output: bool,
+    /// Map of PipeWire node ID to transient output `wl_output` global name.
+    transient_outputs: HashMap<u32, u32>,
 }
 
 impl WlrCaptureBackend {
@@ -45,7 +49,16 @@ impl WlrCaptureBackend {
             active_streams: HashMap::new(),
             pipewire,
             capture_tx,
+            ext_transient_output: false,
+            transient_outputs: HashMap::new(),
         }
+    }
+
+    /// Enable or disable `SourceType::Virtual` via `ext-transient-output-v1`.
+    #[must_use]
+    pub fn with_transient_output(mut self, enabled: bool) -> Self {
+        self.ext_transient_output = enabled;
+        self
     }
 }
 
@@ -55,16 +68,21 @@ impl CaptureBackend for WlrCaptureBackend {
     }
 
     fn get_sources(&self, source_types: &[SourceType]) -> Result<Vec<SourceInfo>> {
-        if source_types.is_empty() {
-            return Ok(self.sources.clone());
+        let mut out: Vec<SourceInfo> = if source_types.is_empty() {
+            self.sources.clone()
+        } else {
+            self.sources
+                .iter()
+                .filter(|s| source_types.contains(&s.source_type))
+                .cloned()
+                .collect()
+        };
+        if self.ext_transient_output
+            && (source_types.is_empty() || source_types.contains(&SourceType::Virtual))
+        {
+            out.push(super::virtual_monitor_source());
         }
-
-        Ok(self
-            .sources
-            .iter()
-            .filter(|s| source_types.contains(&s.source_type))
-            .cloned()
-            .collect())
+        Ok(out)
     }
 
     fn create_capture_session(
@@ -75,14 +93,24 @@ impl CaptureBackend for WlrCaptureBackend {
         let mut streams = Vec::new();
 
         for source in sources {
-            // Verify source exists
-            if !self.sources.iter().any(|s| s.id == source.id) {
-                return Err(PortalError::SourceNotFound(source.id));
-            }
+            let (output_global_name, created_transient) =
+                if source.source_type == SourceType::Virtual {
+                    if !self.ext_transient_output {
+                        return Err(PortalError::SourceNotFound(source.id));
+                    }
+                    let global_name =
+                        super::create_transient_output_via_channel(&self.capture_tx, source)?;
+                    (global_name, true)
+                } else {
+                    if !self.sources.iter().any(|s| s.id == source.id) {
+                        return Err(PortalError::SourceNotFound(source.id));
+                    }
+                    (source.id, false)
+                };
 
             // Create a real PipeWire stream via the manager
             let config = crate::pipewire::StreamConfig {
-                source_id: source.id,
+                source_id: output_global_name,
                 width: source.width,
                 height: source.height,
                 framerate: 30,
@@ -98,6 +126,13 @@ impl CaptureBackend for WlrCaptureBackend {
                     Ok(handle) => {
                         tokio::task::block_in_place(|| handle.block_on(pw.create_stream(config)))
                             .map_err(|e| {
+                                if created_transient {
+                                    let _ = self.capture_tx.send(
+                                        CaptureCommand::DestroyTransientOutput {
+                                            global_name: output_global_name,
+                                        },
+                                    );
+                                }
                                 PortalError::PipeWire(format!("Failed to create stream: {e}"))
                             })?
                     }
@@ -113,7 +148,7 @@ impl CaptureBackend for WlrCaptureBackend {
             let stream = StreamInfo {
                 node_id,
                 serial: stream_ids.serial,
-                source_id: source.id,
+                source_id: output_global_name,
                 position: (source.x, source.y),
                 size: (source.width, source.height),
                 source_type: source.source_type,
@@ -134,7 +169,7 @@ impl CaptureBackend for WlrCaptureBackend {
             // The event loop will request frames from the compositor and deliver
             // pixel data to PipeWire via queue_buffer().
             if let Err(e) = self.capture_tx.send(CaptureCommand::StartCapture {
-                output_global_name: source.id,
+                output_global_name,
                 node_id,
                 width: source.width,
                 height: source.height,
@@ -147,6 +182,9 @@ impl CaptureBackend for WlrCaptureBackend {
                 );
             }
 
+            if created_transient {
+                self.transient_outputs.insert(node_id, output_global_name);
+            }
             self.active_streams.insert(node_id, stream.clone());
             streams.push(stream);
         }
@@ -161,6 +199,11 @@ impl CaptureBackend for WlrCaptureBackend {
                 let _ = self
                     .capture_tx
                     .send(CaptureCommand::StopCapture { node_id: *id });
+                if let Some(global_name) = self.transient_outputs.remove(id) {
+                    let _ = self
+                        .capture_tx
+                        .send(CaptureCommand::DestroyTransientOutput { global_name });
+                }
 
                 // Destroy the PipeWire stream
                 let pw = Arc::clone(&self.pipewire);
@@ -182,7 +225,11 @@ impl CaptureBackend for WlrCaptureBackend {
     }
 
     fn available_source_types(&self) -> u32 {
-        SourceType::Monitor.to_bits()
+        if self.ext_transient_output {
+            SourceType::Monitor.to_bits() | SourceType::Virtual.to_bits()
+        } else {
+            SourceType::Monitor.to_bits()
+        }
     }
 
     fn available_cursor_modes(&self) -> u32 {

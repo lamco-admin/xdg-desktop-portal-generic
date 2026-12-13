@@ -382,10 +382,6 @@ mod wire_tests {
     use super::*;
     use crate::wayland::dispatch::WaylandState;
 
-    #[expect(
-        dead_code,
-        reason = "wayland-scanner generated server bindings for wire test"
-    )]
     mod server_proto {
         use wayland_server;
         pub(super) mod __interfaces {

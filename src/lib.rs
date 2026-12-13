@@ -25,6 +25,7 @@
 //! | Capture | ext-image-copy-capture-v1 | wlr-screencopy-unstable-v1 |
 //! | Input | wlr-virtual-pointer + zwp-virtual-keyboard | EIS bridge |
 //! | Clipboard | ext-data-control-v1 | zwlr-data-control-manager-v1 |
+//! | Virtual Outputs | ext-transient-output-v1 | (none) |
 //!
 //! Protocol selection is automatic based on compositor capabilities. Override via
 //! environment variables:
@@ -105,7 +106,10 @@ pub use types::{
     KeyboardEvent, PointerBarrier, PointerEvent, ScrollAxis, SourceInfo, SourceType, StreamInfo,
     TouchEvent,
 };
-pub use wayland::{globals::AvailableProtocols as WaylandProtocols, screencopy::RawFrame};
+pub use wayland::{
+    TransientOutputConfig, TransientOutputResult, TransientOutputState,
+    globals::AvailableProtocols as WaylandProtocols, screencopy::RawFrame,
+};
 
 /// The portal backend service.
 ///

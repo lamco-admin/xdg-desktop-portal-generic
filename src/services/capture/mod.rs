@@ -180,15 +180,17 @@ pub fn create_capture_backend(
             if prefs.handshake_timeout_ms > 0 {
                 tracing::info!("  Handshake timeout: {}ms", prefs.handshake_timeout_ms);
             }
-            Ok(Box::new(ExtCaptureBackend::new(
-                sources, pipewire, capture_tx,
-            )))
+            Ok(Box::new(
+                ExtCaptureBackend::new(sources, pipewire, capture_tx)
+                    .with_transient_output(protocols.ext_transient_output),
+            ))
         }
         Ok(CaptureProtocol::WlrScreencopy) => {
             tracing::info!("Using wlr-screencopy-v1 for screen capture");
-            Ok(Box::new(WlrCaptureBackend::new(
-                sources, pipewire, capture_tx,
-            )))
+            Ok(Box::new(
+                WlrCaptureBackend::new(sources, pipewire, capture_tx)
+                    .with_transient_output(protocols.ext_transient_output),
+            ))
         }
         Err(e) => {
             tracing::warn!("Capture protocol selection failed: {}", e);
@@ -199,6 +201,65 @@ pub fn create_capture_backend(
                 capture_tx,
             )))
         }
+    }
+}
+
+/// Synthetic `SourceInfo::id` representing a virtual monitor to be created on demand.
+pub(super) const VIRTUAL_OUTPUT_SOURCE_ID: u32 = 0;
+
+/// Default virtual monitor descriptor offered when `ext-transient-output-v1` is available.
+pub(super) fn virtual_monitor_source() -> SourceInfo {
+    SourceInfo {
+        id: VIRTUAL_OUTPUT_SOURCE_ID,
+        name: "virtual-monitor".to_string(),
+        description: "Virtual Monitor (ext-transient-output-v1)".to_string(),
+        width: 1920,
+        height: 1080,
+        refresh_rate: 60_000,
+        x: 0,
+        y: 0,
+        scale: 1,
+        source_type: SourceType::Virtual,
+    }
+}
+
+/// Request a transient virtual output from the Wayland event loop and wait for its global name.
+pub(super) fn create_transient_output_via_channel(
+    capture_tx: &mpsc::Sender<CaptureCommand>,
+    source: &SourceInfo,
+) -> Result<u32> {
+    let width = i32::try_from(source.width).map_err(|_| {
+        crate::error::PortalError::Wayland("Virtual output width exceeds i32::MAX".to_string())
+    })?;
+    let height = i32::try_from(source.height).map_err(|_| {
+        crate::error::PortalError::Wayland("Virtual output height exceeds i32::MAX".to_string())
+    })?;
+    let scale120 = u32::try_from(source.scale)
+        .ok()
+        .filter(|&s| s > 0)
+        .map(|s| s.saturating_mul(120));
+    let config = crate::wayland::TransientOutputConfig {
+        app_id: Some("org.freedesktop.impl.portal.desktop.generic".to_string()),
+        sink_tag: Some(source.name.clone()),
+        description: Some(source.description.clone()),
+        buffer_size: Some((width, height)),
+        scale120,
+    };
+    let (reply_tx, reply_rx) = mpsc::channel();
+    capture_tx
+        .send(CaptureCommand::CreateTransientOutput {
+            config,
+            reply: reply_tx,
+        })
+        .map_err(|e| {
+            crate::error::PortalError::Wayland(format!("Failed to request transient output: {e}"))
+        })?;
+    match reply_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(Ok(global_name)) => Ok(global_name),
+        Ok(Err(msg)) => Err(crate::error::PortalError::Wayland(msg)),
+        Err(e) => Err(crate::error::PortalError::Wayland(format!(
+            "Timed out waiting for transient output creation: {e}"
+        ))),
     }
 }
 

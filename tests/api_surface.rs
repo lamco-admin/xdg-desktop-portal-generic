@@ -304,3 +304,20 @@ fn a_frames_claim_reads_through_the_crates_own_exports() {
         Some(FrameTransform::VerticalFlip)
     );
 }
+
+#[test]
+fn transient_output_types_are_reexported_at_crate_root() {
+    let cfg = xdg_desktop_portal_generic::TransientOutputConfig {
+        app_id: Some("io.lamco.rdp-server".to_string()),
+        sink_tag: Some("virtual-1".to_string()),
+        description: Some("Virtual Monitor".to_string()),
+        buffer_size: Some((1920, 1080)),
+        scale120: Some(120),
+    };
+    assert!(cfg.validate().is_ok());
+    let res = xdg_desktop_portal_generic::TransientOutputResult::Created { global_name: 42 };
+    assert_eq!(
+        res,
+        xdg_desktop_portal_generic::TransientOutputResult::Created { global_name: 42 }
+    );
+}
