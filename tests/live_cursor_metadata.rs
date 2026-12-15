@@ -396,3 +396,103 @@ fn check(buffers: &[Seen], moves: [(i32, i32); 3], late: bool) {
         "a still picture needs cursor-only updates"
     );
 }
+
+/// A started `Metadata` stream of one output and what its consumer sees.
+struct Stream {
+    seen: mpsc::Receiver<Seen>,
+    stop: mpsc::Sender<()>,
+    consumer: thread::JoinHandle<()>,
+}
+
+impl Stream {
+    fn finish(self) -> Vec<Seen> {
+        let _ = self.stop.send(());
+        self.consumer.join().expect("consumer thread");
+        self.seen.try_iter().collect()
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs PipeWire and a still compositor with cursor capture and two outputs"]
+async fn each_output_stream_sees_the_pointer_only_on_its_output() {
+    let pointer = Pointer::create();
+    let connection = WaylandConnection::connect().expect("compositor");
+    let manager = Arc::new(PipeWireManager::start().expect("PipeWire manager"));
+    let (stop, shared, capture_tx, event_loop) =
+        connection.spawn_event_loop_with_frame_channel(Arc::clone(&manager), None);
+    let mut outputs = shared.lock().expect("state").sources.clone();
+    outputs.sort_by_key(|output| output.x);
+    let [left, right] = outputs.as_slice() else {
+        panic!("needs two outputs, not {}", outputs.len());
+    };
+    // Both outputs side by side, which the pointer's absolute moves span.
+    let layout = (left.width + right.width, left.height.max(right.height));
+    pointer.move_to(20, 20, layout);
+
+    let mut streams = Vec::new();
+    for output in [left, right] {
+        let node_id = manager
+            .create_stream(StreamConfig {
+                source_id: output.id,
+                width: output.width,
+                height: output.height,
+                framerate: 60,
+                cursor_metadata: true,
+            })
+            .await
+            .expect("portal stream")
+            .node_id;
+        let (seen_tx, seen) = mpsc::channel();
+        let (stop_tx, consumer_stop) = mpsc::channel();
+        let consumer = thread::spawn(move || consume(node_id, seen_tx, &consumer_stop));
+        thread::sleep(Duration::from_millis(500));
+        capture_tx
+            .send(CaptureCommand::StartCapture {
+                output_global_name: output.id,
+                node_id,
+                width: output.width,
+                height: output.height,
+                cursor_mode: CursorMode::Metadata,
+            })
+            .expect("start capture");
+        streams.push(Stream {
+            seen,
+            stop: stop_tx,
+            consumer,
+        });
+    }
+    thread::sleep(Duration::from_millis(500));
+
+    for to in [(100, 100), (left.width + 200, 150), (300, 300)] {
+        pointer.move_to(to.0, to.1, layout);
+        thread::sleep(Duration::from_millis(300));
+    }
+    stop.store(true, Ordering::SeqCst);
+    event_loop.join().expect("event loop");
+
+    // Where each stream saw the pointer, `None` while it was on the other one,
+    // with repeats of the same place dropped.
+    let visits: Vec<Vec<Option<(i32, i32)>>> = streams
+        .into_iter()
+        .map(|stream| {
+            let mut places: Vec<Option<(i32, i32)>> = stream
+                .finish()
+                .iter()
+                .map(|buffer| (buffer.id != 0).then_some(buffer.position))
+                .collect();
+            places.dedup();
+            places
+        })
+        .collect();
+    println!("left {:?}\nright {:?}", visits[0], visits[1]);
+    assert!(
+        visits[0].ends_with(&[Some((100, 100)), None, Some((300, 300))]),
+        "left stream: {:?}",
+        visits[0]
+    );
+    assert!(
+        visits[1].ends_with(&[Some((200, 150)), None]),
+        "right stream: {:?}",
+        visits[1]
+    );
+}
