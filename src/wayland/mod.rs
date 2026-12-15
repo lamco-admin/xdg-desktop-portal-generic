@@ -13,6 +13,7 @@
 //! - Provides access to bound protocol objects
 //! - Integrates with tokio via `AsyncFd` for event dispatch
 
+pub mod cursor;
 pub mod dispatch;
 pub mod ext_capture;
 pub mod globals;
@@ -1008,18 +1009,23 @@ impl WaylandConnection {
                     match output {
                         Some(output) => {
                             if use_ext {
-                                let paint_cursors = matches!(cursor_mode, CursorMode::Embedded);
                                 self.state.ext_capture.start_capture(
                                     &self.queue_handle,
                                     output,
                                     output_global_name,
                                     node_id,
-                                    paint_cursors,
+                                    cursor_mode,
                                 );
                                 if let Some((w, h)) = mode {
                                     self.state.ext_capture.note_output_mode(node_id, w, h);
                                 }
                             } else {
+                                if cursor_mode == CursorMode::Metadata {
+                                    tracing::warn!(
+                                        node_id,
+                                        "wlr-screencopy has no cursor capture: This stream carries no pointer"
+                                    );
+                                }
                                 self.state.screencopy.start_capture(
                                     &self.queue_handle,
                                     output,

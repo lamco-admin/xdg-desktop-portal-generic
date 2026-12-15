@@ -25,6 +25,7 @@ use wayland_protocols::{
             ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
         },
         image_copy_capture::v1::client::{
+            ext_image_copy_capture_cursor_session_v1::{self, ExtImageCopyCaptureCursorSessionV1},
             ext_image_copy_capture_frame_v1::{self, ExtImageCopyCaptureFrameV1},
             ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1,
             ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
@@ -69,6 +70,7 @@ use wayland_protocols_wlr::{
 };
 
 use super::{
+    cursor::{CursorImageKey, CursorSessionKey},
     ext_capture::ExtCaptureState,
     input_capture::{CachedKeymap, InputCaptureBarrierState},
     screencopy::ScreencopyState,
@@ -357,8 +359,20 @@ impl Dispatch<WlSeat, ()> for WaylandState {
             Event::Capabilities { capabilities } => {
                 if let wayland_client::WEnum::Value(caps) = capabilities {
                     if caps.contains(Capability::Pointer) && state.pointer.is_none() {
-                        state.pointer = Some(proxy.get_pointer(qh, ()));
+                        let pointer = proxy.get_pointer(qh, ());
+                        state.ext_capture.set_pointer(Some(pointer.clone()), qh);
+                        state.pointer = Some(pointer);
                         tracing::debug!("Bound wl_pointer from seat capabilities");
+                    }
+                    if !caps.contains(Capability::Pointer)
+                        && let Some(pointer) = state.pointer.take()
+                    {
+                        state.ext_capture.set_pointer(None, qh);
+                        // `release` exists from version 3 of the seat.
+                        if wayland_client::Proxy::version(&pointer) >= 3 {
+                            pointer.release();
+                        }
+                        tracing::debug!("The seat lost its pointer");
                     }
                     if caps.contains(Capability::Keyboard) && state.keyboard.is_none() {
                         state.keyboard = Some(proxy.get_keyboard(qh, ()));
@@ -963,6 +977,123 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, u32> for WaylandState {
                 );
             }
         }
+    }
+}
+
+// === Cursor capture Dispatch impls ===
+
+impl Dispatch<ExtImageCopyCaptureCursorSessionV1, CursorSessionKey> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtImageCopyCaptureCursorSessionV1,
+        event: ext_image_copy_capture_cursor_session_v1::Event,
+        data: &CursorSessionKey,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        use ext_image_copy_capture_cursor_session_v1::Event;
+        let node_id = data.0;
+        let Some(cursor) = state.ext_capture.cursor_mut(node_id) else {
+            return;
+        };
+        // A hotspot alone changes nothing until the next image is ready.
+        let changed = match event {
+            Event::Enter => {
+                cursor.on_enter();
+                true
+            }
+            Event::Leave => {
+                cursor.on_leave();
+                true
+            }
+            Event::Position { x, y } => {
+                cursor.on_position(x, y);
+                true
+            }
+            Event::Hotspot { x, y } => {
+                cursor.on_hotspot(x, y);
+                false
+            }
+            other => {
+                tracing::warn!(node_id, event = ?other, "cursor session: unknown event");
+                false
+            }
+        };
+        state.ext_capture.after_cursor_event(node_id, changed, qh);
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureSessionV1, CursorImageKey> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtImageCopyCaptureSessionV1,
+        event: ext_image_copy_capture_session_v1::Event,
+        data: &CursorImageKey,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        use ext_image_copy_capture_session_v1::Event;
+        let node_id = data.0;
+        let Some(cursor) = state.ext_capture.cursor_mut(node_id) else {
+            return;
+        };
+        match event {
+            Event::BufferSize { width, height } => {
+                let constraints = cursor.constraints_mut();
+                constraints.width = width;
+                constraints.height = height;
+            }
+            Event::ShmFormat { format } => {
+                cursor.constraints_mut().shm_formats.push(format.into());
+            }
+            // The image is read by the CPU, so only shared memory is used.
+            Event::DmabufDevice { .. } | Event::DmabufFormat { .. } => {}
+            Event::Done => cursor.on_constraints_done(),
+            Event::Stopped => cursor.on_stopped(),
+            other => {
+                tracing::warn!(node_id, event = ?other, "cursor image session: unknown event");
+            }
+        }
+        state.ext_capture.after_cursor_event(node_id, false, qh);
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureFrameV1, CursorImageKey> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtImageCopyCaptureFrameV1,
+        event: ext_image_copy_capture_frame_v1::Event,
+        data: &CursorImageKey,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        use ext_image_copy_capture_frame_v1::{Event, FailureReason};
+        let node_id = data.0;
+        let Some(cursor) = state.ext_capture.cursor_mut(node_id) else {
+            return;
+        };
+        let changed = match event {
+            Event::Transform { transform } => {
+                if let Some(transform) = super::screencopy::frame_transform(transform) {
+                    cursor.on_frame_transform(transform);
+                }
+                false
+            }
+            // The image is read whole, and its time says nothing a consumer uses.
+            Event::Damage { .. } | Event::PresentationTime { .. } => false,
+            Event::Ready => cursor.on_frame_ready(),
+            Event::Failed { reason } => {
+                cursor.on_frame_failed(
+                    reason == wayland_client::WEnum::Value(FailureReason::BufferConstraints),
+                );
+                false
+            }
+            other => {
+                tracing::warn!(node_id, event = ?other, "cursor image frame: unknown event");
+                false
+            }
+        };
+        state.ext_capture.after_cursor_event(node_id, changed, qh);
     }
 }
 

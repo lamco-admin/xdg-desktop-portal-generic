@@ -34,6 +34,7 @@ use wayland_client::{
     QueueHandle,
     protocol::{
         wl_output::WlOutput,
+        wl_pointer::WlPointer,
         wl_shm::{self, WlShm},
     },
 };
@@ -50,10 +51,15 @@ use wayland_protocols::ext::{
 };
 
 use super::{
+    cursor::{CursorCapture, CursorImageKey, CursorSessionKey, FrameCursor},
     dispatch::WaylandState,
     screencopy::{BufferFormatInfo, ShmFrameBuffer, content_age},
 };
-use crate::{pipewire::PipeWireManager, types::DamageRect, wayland::ScreenshotData};
+use crate::{
+    pipewire::PipeWireManager,
+    types::{CursorMode, DamageRect},
+    wayland::ScreenshotData,
+};
 
 /// Counter for generating unique screenshot capture IDs in the ext protocol.
 /// Uses a different high range from screencopy to avoid collision.
@@ -169,6 +175,17 @@ pub struct ActiveExtCapture {
     /// The output's mode (`wl_output.mode`, in pixels) when this capture last
     /// saw it, so a later `done` can tell a real mode change from a repeat.
     output_mode: Option<(u32, u32)>,
+    /// Whether this stream carries the pointer as metadata (`Metadata` mode).
+    cursor_metadata: bool,
+    /// The pointer's cursor session, while the seat has a pointer.
+    cursor: Option<CursorCapture>,
+    /// The last content frame's transform, size and format, which a
+    /// cursor-only update describes itself with.
+    last_content: Option<(FrameTransform, u32, u32, u32)>,
+    /// The pointer changed since the last frame or update that carried it.
+    cursor_dirty: bool,
+    /// The earliest the next cursor-only update goes out.
+    next_cursor_due: Instant,
 }
 
 impl ActiveExtCapture {
@@ -201,6 +218,8 @@ pub struct ExtCaptureState {
     pub source_manager: Option<ExtOutputImageCaptureSourceManagerV1>,
     /// Active captures, keyed by PipeWire node ID.
     pub captures: HashMap<u32, ActiveExtCapture>,
+    /// The seat's pointer, which cursor sessions capture.
+    pointer: Option<WlPointer>,
     /// Reference to the PipeWire manager for sending frame data.
     pub pipewire: Option<Arc<PipeWireManager>>,
     /// Direct frame channel for in-process consumers (bypasses PipeWire).
@@ -247,8 +266,9 @@ impl ExtCaptureState {
         output: WlOutput,
         output_global_name: u32,
         node_id: u32,
-        paint_cursors: bool,
+        cursor_mode: CursorMode,
     ) {
+        let paint_cursors = cursor_mode == CursorMode::Embedded;
         let Some(source_manager) = &self.source_manager else {
             tracing::error!("Cannot start ext capture: source manager not bound");
             return;
@@ -308,9 +328,15 @@ impl ExtCaptureState {
             next_request_due: Instant::now() + self.min_frame_interval,
             paint_cursors,
             output_mode: None,
+            cursor_metadata: cursor_mode == CursorMode::Metadata,
+            cursor: None,
+            last_content: None,
+            cursor_dirty: false,
+            next_cursor_due: Instant::now(),
         };
 
         self.captures.insert(node_id, capture);
+        self.attach_cursor(node_id, qh);
     }
 
     /// Record the mode the captured output has now, as the baseline a later
@@ -385,6 +411,7 @@ impl ExtCaptureState {
         }
         capture.pending_damage.clear();
         capture.pending_claim = OrientationClaim::Unknown;
+        capture.cursor = None;
         capture.session.destroy();
         capture.source.destroy();
         let options = if capture.paint_cursors {
@@ -401,7 +428,121 @@ impl ExtCaptureState {
         capture.timeout_reported = false;
         capture.capture_started = None;
         capture.pending_presentation_time = None;
+        capture.last_content = None;
         capture.next_request_due = Instant::now();
+        self.attach_cursor(node_id, qh);
+    }
+
+    /// The seat gained or lost its pointer: Start or end the cursor sessions.
+    pub(super) fn set_pointer(
+        &mut self,
+        pointer: Option<WlPointer>,
+        qh: &QueueHandle<WaylandState>,
+    ) {
+        self.pointer = pointer;
+        let streams: Vec<u32> = self.captures.keys().copied().collect();
+        for node_id in streams {
+            if self.pointer.is_some() {
+                self.attach_cursor(node_id, qh);
+            } else if let Some(capture) = self.captures.get_mut(&node_id)
+                && capture.cursor.take().is_some()
+            {
+                capture.cursor_dirty = true;
+            }
+        }
+    }
+
+    /// Start a stream's cursor session, if it wants one and a pointer exists.
+    fn attach_cursor(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
+        let (Some(manager), Some(pointer)) = (&self.manager, &self.pointer) else {
+            return;
+        };
+        let Some(capture) = self.captures.get_mut(&node_id) else {
+            return;
+        };
+        if !capture.cursor_metadata || capture.cursor.is_some() || capture.stopped {
+            return;
+        }
+        let session = manager.create_pointer_cursor_session(
+            &capture.source,
+            pointer,
+            qh,
+            CursorSessionKey(node_id),
+        );
+        let images = session.get_capture_session(qh, CursorImageKey(node_id));
+        capture.cursor = Some(CursorCapture::new(session, images));
+        tracing::debug!(node_id, "Capturing the pointer as metadata");
+    }
+
+    /// A stream's cursor session, for its events.
+    pub(super) fn cursor_mut(&mut self, node_id: u32) -> Option<&mut CursorCapture> {
+        self.captures.get_mut(&node_id)?.cursor.as_mut()
+    }
+
+    /// After a cursor event: Ask for the next image and, when the pointer
+    /// changed, send an update.
+    pub(super) fn after_cursor_event(
+        &mut self,
+        node_id: u32,
+        changed: bool,
+        qh: &QueueHandle<WaylandState>,
+    ) {
+        let Some(capture) = self.captures.get_mut(&node_id) else {
+            return;
+        };
+        if let (Some(shm), Some(cursor)) = (&self.shm, capture.cursor.as_mut()) {
+            cursor.request_image(node_id, shm, qh);
+        }
+        if changed {
+            capture.cursor_dirty = true;
+            self.send_cursor_update(node_id);
+        }
+    }
+
+    /// Send a cursor-only update if the pointer changed, one is due and the
+    /// stream has had a frame to describe it with.
+    fn send_cursor_update(&mut self, node_id: u32) {
+        let interval = self.cursor_interval();
+        let Some(capture) = self.captures.get_mut(&node_id) else {
+            return;
+        };
+        let now = Instant::now();
+        if !capture.cursor_dirty || now < capture.next_cursor_due {
+            return;
+        }
+        let Some((transform, width, height, format_raw)) = capture.last_content else {
+            return;
+        };
+        let cursor = match &capture.cursor {
+            Some(cursor) => cursor.snapshot(transform, width, height),
+            None if capture.cursor_metadata => FrameCursor::outside(),
+            None => return,
+        };
+        capture.cursor_dirty = false;
+        capture.next_cursor_due = now + interval;
+        let claim = OrientationClaim::Declared(transform);
+        if let Some(tx) = &self.frame_tx {
+            let frame = super::screencopy::RawFrame {
+                node_id,
+                width,
+                height,
+                format_raw,
+                claim,
+                cursor: Some(cursor),
+                ..Default::default()
+            };
+            if tx.send(frame).is_err() {
+                tracing::warn!(node_id, "ext capture: direct frame channel closed");
+            }
+        } else if let Some(pw) = &self.pipewire {
+            pw.queue_cursor(node_id, width, height, format_raw, transform, cursor);
+        }
+    }
+
+    /// How often cursor-only updates go out: The capture pacing, and at most
+    /// 60 a second.
+    fn cursor_interval(&self) -> Duration {
+        self.min_frame_interval.max(Duration::from_micros(16_667))
     }
 
     /// Start a one-shot screenshot capture via the ext protocol.
@@ -454,6 +595,11 @@ impl ExtCaptureState {
             next_request_due: Instant::now(),
             paint_cursors: true,
             output_mode: None,
+            cursor_metadata: false,
+            cursor: None,
+            last_content: None,
+            cursor_dirty: false,
+            next_cursor_due: Instant::now(),
         };
 
         self.captures.insert(screenshot_id, capture);
@@ -720,38 +866,20 @@ impl ExtCaptureState {
             let damage_region_count =
                 u32::try_from(damage_regions.len().max(1)).unwrap_or(u32::MAX);
 
-            if let Some(tx) = &self.frame_tx {
-                let frame = super::screencopy::RawFrame {
-                    node_id,
-                    data,
-                    width,
-                    height,
-                    stride,
-                    format_raw,
-                    damage_regions,
-                    claim,
-                    presentation_time,
-                };
-                if tx.send(frame).is_err() {
-                    tracing::warn!(node_id, "ext capture: direct frame channel closed");
-                } else {
-                    self.frames_sent_to_channel += 1;
-                    tracing::trace!(node_id, width, height, "Sent ext frame via direct channel");
-                }
-            } else if let Some(pw) = &self.pipewire {
-                let transform = claim.transform().unwrap_or_default();
-                pw.queue_buffer(
-                    node_id,
-                    data,
-                    width,
-                    height,
-                    stride,
-                    format_raw,
-                    transform,
-                    presentation_time,
-                );
-                tracing::trace!(node_id, width, height, "Queued ext frame to PipeWire");
-            }
+            let cursor = self.content_cursor(node_id, claim, width, height, format_raw);
+
+            self.deliver(super::screencopy::RawFrame {
+                node_id,
+                data,
+                width,
+                height,
+                stride,
+                format_raw,
+                damage_regions,
+                claim,
+                presentation_time,
+                cursor,
+            });
 
             self.report_frame(
                 node_id,
@@ -763,6 +891,58 @@ impl ExtCaptureState {
 
             self.request_next_frame(node_id, qh);
         }
+    }
+
+    /// Hand a captured frame to the direct channel, or to PipeWire without one.
+    fn deliver(&mut self, frame: super::screencopy::RawFrame) {
+        let (node_id, width, height) = (frame.node_id, frame.width, frame.height);
+        if let Some(tx) = &self.frame_tx {
+            if tx.send(frame).is_err() {
+                tracing::warn!(node_id, "ext capture: direct frame channel closed");
+            } else {
+                self.frames_sent_to_channel += 1;
+                tracing::trace!(node_id, width, height, "Sent ext frame via direct channel");
+            }
+        } else if let Some(pw) = &self.pipewire {
+            let transform = frame.claim.transform().unwrap_or_default();
+            pw.queue_buffer(
+                node_id,
+                frame.data,
+                width,
+                height,
+                frame.stride,
+                frame.format_raw,
+                transform,
+                frame.presentation_time,
+                frame.cursor,
+            );
+            tracing::trace!(node_id, width, height, "Queued ext frame to PipeWire");
+        }
+    }
+
+    /// The pointer for a content frame, which also becomes what later
+    /// cursor-only updates describe themselves with.
+    fn content_cursor(
+        &mut self,
+        node_id: u32,
+        claim: OrientationClaim,
+        width: u32,
+        height: u32,
+        format_raw: u32,
+    ) -> Option<FrameCursor> {
+        let interval = self.cursor_interval();
+        let capture = self.captures.get_mut(&node_id)?;
+        let transform = claim.transform().unwrap_or_default();
+        capture.last_content = Some((transform, width, height, format_raw));
+        if !capture.cursor_metadata {
+            return None;
+        }
+        capture.cursor_dirty = false;
+        capture.next_cursor_due = Instant::now() + interval;
+        Some(match &capture.cursor {
+            Some(cursor) => cursor.snapshot(transform, width, height),
+            None => FrameCursor::outside(),
+        })
     }
 
     /// The delivered frame's `presentation_time`, if the compositor sent one.
@@ -978,6 +1158,15 @@ impl ExtCaptureState {
     /// again. The event loop calls this periodically so paced captures
     /// still make progress.
     pub fn pump_paced_requests(&mut self, qh: &QueueHandle<WaylandState>) {
+        let dirty: Vec<u32> = self
+            .captures
+            .iter()
+            .filter(|(_, c)| c.cursor_dirty)
+            .map(|(&id, _)| id)
+            .collect();
+        for node_id in dirty {
+            self.send_cursor_update(node_id);
+        }
         if self.min_frame_interval.is_zero() {
             return;
         }
@@ -997,14 +1186,22 @@ impl ExtCaptureState {
     /// if any. Used by the event loop to size its poll timeout so paced
     /// captures aren't held back by a coarser fixed timeout.
     pub fn next_pump_wakeup(&self) -> Option<Instant> {
-        if self.min_frame_interval.is_zero() {
-            return None;
-        }
-        self.captures
+        let cursor = self
+            .captures
             .values()
-            .filter(|c| c.held_back_by_pacing())
-            .map(|c| c.next_request_due)
-            .min()
+            .filter(|c| c.cursor_dirty && c.last_content.is_some())
+            .map(|c| c.next_cursor_due)
+            .min();
+        let frame = if self.min_frame_interval.is_zero() {
+            None
+        } else {
+            self.captures
+                .values()
+                .filter(|c| c.held_back_by_pacing())
+                .map(|c| c.next_request_due)
+                .min()
+        };
+        cursor.into_iter().chain(frame).min()
     }
 }
 
@@ -1039,6 +1236,11 @@ mod tests {
             next_request_due: Instant::now(),
             paint_cursors: false,
             output_mode: None,
+            cursor_metadata: false,
+            cursor: None,
+            last_content: None,
+            cursor_dirty: false,
+            next_cursor_due: Instant::now(),
         }
     }
 

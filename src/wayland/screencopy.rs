@@ -387,6 +387,9 @@ pub struct RawFrame {
     /// wlroots gives the output's commit time on `CLOCK_MONOTONIC` in both.
     /// `wlr-screencopy` lets a compositor use a clock with any offset.
     pub presentation_time: Option<std::time::Duration>,
+    /// The pointer, in the `Metadata` cursor mode. A frame with a cursor and
+    /// no `data` is a cursor-only update: The picture hasn't changed.
+    pub cursor: Option<super::cursor::FrameCursor>,
 }
 
 /// The time from a frame's presentation time to now, or `None` if it isn't a
@@ -415,6 +418,7 @@ impl Default for RawFrame {
             damage_regions: Vec::new(),
             claim: OrientationClaim::Unknown,
             presentation_time: None,
+            cursor: None,
         }
     }
 }
@@ -945,6 +949,7 @@ impl ScreencopyState {
                 damage_regions,
                 claim,
                 presentation_time,
+                cursor: None,
             });
 
             self.report_frame(
@@ -982,6 +987,7 @@ impl ScreencopyState {
                 frame.format_raw,
                 transform,
                 frame.presentation_time,
+                None,
             );
             tracing::trace!(node_id, width, height, "Queued frame to PipeWire");
         }

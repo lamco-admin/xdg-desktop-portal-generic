@@ -36,7 +36,7 @@ use pipewire::loop_::Timeout;
 pub use stream::StreamConfig;
 use tokio::sync::oneshot;
 
-use crate::error::PortalError;
+use crate::{error::PortalError, wayland::cursor::FrameCursor};
 
 /// Identifiers returned to the caller when a PipeWire stream is created.
 #[derive(Debug, Clone, Copy)]
@@ -87,6 +87,8 @@ pub enum PipeWireCommand {
         /// The frame's presentation time, written into the buffer's
         /// `SPA_META_Header`.
         presentation_time: Option<Duration>,
+        /// The pointer, for streams that carry it as metadata.
+        cursor: Option<FrameCursor>,
     },
     /// Get a restricted PipeWire connection fd for a client.
     OpenRemote {
@@ -334,6 +336,7 @@ impl PipeWireManager {
                         format,
                         transform,
                         presentation_time,
+                        cursor,
                     } => {
                         if let Some(pw_stream) = streams.get_mut(&node_id) {
                             if let Err(e) = pw_stream.queue_frame(
@@ -344,6 +347,7 @@ impl PipeWireManager {
                                 format,
                                 transform,
                                 presentation_time,
+                                cursor.as_ref(),
                             ) {
                                 tracing::warn!(
                                     node_id = node_id,
@@ -493,6 +497,7 @@ impl PipeWireManager {
         format: u32,
         transform: FrameTransform,
         presentation_time: Option<Duration>,
+        cursor: Option<FrameCursor>,
     ) {
         let _ = self.command_tx.send(PipeWireCommand::QueueBuffer {
             node_id,
@@ -503,7 +508,33 @@ impl PipeWireManager {
             format,
             transform,
             presentation_time,
+            cursor,
         });
+    }
+
+    /// Queue a cursor-only update (fire-and-forget): The pointer moved or
+    /// changed while the picture didn't. `width`, `height`, `format` and
+    /// `transform` describe the last frame.
+    pub fn queue_cursor(
+        &self,
+        node_id: u32,
+        width: u32,
+        height: u32,
+        format: u32,
+        transform: FrameTransform,
+        cursor: FrameCursor,
+    ) {
+        self.queue_buffer(
+            node_id,
+            Vec::new(),
+            width,
+            height,
+            width * 4,
+            format,
+            transform,
+            None,
+            Some(cursor),
+        );
     }
 
     /// Get a PipeWire remote connection fd for a client.
@@ -558,6 +589,7 @@ mod detached_tests {
             width: 1280,
             height: 800,
             framerate: 30,
+            cursor_metadata: false,
         };
         let first = manager.create_stream(config()).await.expect("a local id");
         let second = manager.create_stream(config()).await.expect("a local id");
@@ -583,6 +615,7 @@ mod tests {
             width: 1920,
             height: 1080,
             framerate: 30,
+            cursor_metadata: false,
         };
         let (tx, _rx) = oneshot::channel();
         let cmd = PipeWireCommand::CreateStream { config, reply: tx };
@@ -598,6 +631,7 @@ mod tests {
             width: 2560,
             height: 1440,
             framerate: 60,
+            cursor_metadata: false,
         };
         assert_eq!(config.source_id, 1);
         assert_eq!(config.width, 2560);

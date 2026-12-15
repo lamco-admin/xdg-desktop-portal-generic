@@ -8,7 +8,13 @@
 //! deliver a different in-memory byte order than what was captured at
 //! stream-creation time.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use lamco_frame_orientation::FrameTransform;
 use pipewire::{
@@ -16,7 +22,13 @@ use pipewire::{
     stream::{StreamBox, StreamFlags},
 };
 
-use crate::error::PortalError;
+use crate::{
+    error::PortalError,
+    wayland::cursor::{CursorImage, FrameCursor},
+};
+
+/// The largest cursor image a buffer's cursor meta is offered room for.
+const CURSOR_SIDE_MAX: usize = 384;
 
 /// Configuration for creating a PipeWire video stream.
 #[derive(Debug, Clone)]
@@ -29,6 +41,8 @@ pub struct StreamConfig {
     pub height: u32,
     /// Target framerate.
     pub framerate: u32,
+    /// Whether buffers carry the pointer as `SPA_META_Cursor`.
+    pub cursor_metadata: bool,
 }
 
 /// A PipeWire video source stream.
@@ -37,6 +51,14 @@ pub struct StreamConfig {
 /// (like the xdg-desktop-portal frontend) connect to this node to receive
 /// screen capture frames.
 pub struct PipeWireVideoStream {
+    /// Notes when the stream starts streaming. Declared before the stream, so
+    /// it's dropped first.
+    _listener: pipewire::stream::StreamListener<Arc<AtomicBool>>,
+    /// Set when the stream starts streaming: A new consumer has no cursor
+    /// image, so the next buffer carries it again.
+    resend_cursor: Arc<AtomicBool>,
+    /// The serial of the cursor image the consumer was last sent.
+    cursor_sent: Option<u64>,
     /// The underlying PipeWire stream.
     // SAFETY: StreamBox borrows from CoreBox, but we ensure streams are destroyed
     // before the core in run_thread() cleanup. The 'static is a lifetime erasure
@@ -95,6 +117,23 @@ impl PipeWireVideoStream {
         let format_pod_bytes = format_pod_bytes.ok_or_else(|| {
             PortalError::PipeWire("Failed to build SPA video format pod".to_string())
         })?;
+        let resend_cursor = Arc::new(AtomicBool::new(false));
+        let listener = stream
+            .add_local_listener_with_user_data(Arc::clone(&resend_cursor))
+            .state_changed(|_stream, resend, _old, new| {
+                if matches!(new, pipewire::stream::StreamState::Streaming) {
+                    resend.store(true, Ordering::Relaxed);
+                }
+            })
+            .register()
+            .map_err(|e| PortalError::PipeWire(format!("Failed to listen to stream: {e}")))?;
+        let cursor_pod_bytes = if config.cursor_metadata {
+            Some(Self::build_cursor_meta_pod().ok_or_else(|| {
+                PortalError::PipeWire("Failed to build SPA cursor meta pod".to_string())
+            })?)
+        } else {
+            None
+        };
         let meta_pod_bytes = Self::build_meta_pod(
             libspa::sys::SPA_META_VideoTransform,
             std::mem::size_of::<libspa::sys::spa_meta_videotransform>(),
@@ -108,45 +147,12 @@ impl PipeWireVideoStream {
         )
         .ok_or_else(|| PortalError::PipeWire("Failed to build SPA header meta pod".to_string()))?;
 
-        // The connect() method expects &mut [&libspa::pod::Pod].
-        // We cast our serialized bytes to a Pod reference.
-        // SAFETY: format_pod_bytes was just serialized by PodSerializer and contains
-        // a valid SPA pod. Pod::from_raw creates an immutable reference to it.
-        #[expect(
-            unsafe_code,
-            reason = "SPA pod pointer cast requires unsafe; alignment is validated by libspa serializer"
-        )]
-        #[expect(
-            clippy::cast_ptr_alignment,
-            reason = "SPA pod alignment is validated by libspa"
-        )]
-        let pod = unsafe {
-            libspa::pod::Pod::from_raw(format_pod_bytes.as_ptr().cast::<libspa::sys::spa_pod>())
-        };
-        // SAFETY: as for the format pod above.
-        #[expect(
-            unsafe_code,
-            reason = "SPA pod pointer cast requires unsafe; alignment is validated by libspa serializer"
-        )]
-        #[expect(
-            clippy::cast_ptr_alignment,
-            reason = "SPA pod alignment is validated by libspa"
-        )]
-        let meta_pod = unsafe {
-            libspa::pod::Pod::from_raw(meta_pod_bytes.as_ptr().cast::<libspa::sys::spa_pod>())
-        };
-        // SAFETY: as for the format pod above.
-        #[expect(
-            unsafe_code,
-            reason = "SPA pod pointer cast requires unsafe; alignment is validated by libspa serializer"
-        )]
-        #[expect(
-            clippy::cast_ptr_alignment,
-            reason = "SPA pod alignment is validated by libspa"
-        )]
-        let header_pod = unsafe {
-            libspa::pod::Pod::from_raw(header_pod_bytes.as_ptr().cast::<libspa::sys::spa_pod>())
-        };
+        let mut params = vec![
+            pod_from(&format_pod_bytes),
+            pod_from(&meta_pod_bytes),
+            pod_from(&header_pod_bytes),
+        ];
+        params.extend(cursor_pod_bytes.as_deref().map(pod_from));
 
         // Connect as an output (we produce frames).
         // MAP_BUFFERS: we want CPU-accessible buffers to copy screencopy data into.
@@ -159,7 +165,7 @@ impl PipeWireVideoStream {
                 libspa::utils::Direction::Output,
                 None,
                 StreamFlags::MAP_BUFFERS | StreamFlags::ALLOC_BUFFERS | StreamFlags::DRIVER,
-                &mut [pod, meta_pod, header_pod],
+                &mut params,
             )
             .map_err(|e| PortalError::PipeWire(format!("Failed to connect stream: {e}")))?;
 
@@ -169,6 +175,9 @@ impl PipeWireVideoStream {
         let node_id = stream.node_id();
 
         Ok(Self {
+            _listener: listener,
+            resend_cursor,
+            cursor_sent: None,
             stream,
             node_id,
             sequence: 0,
@@ -297,6 +306,52 @@ impl PipeWireVideoStream {
         }
     }
 
+    /// Build the meta param that gives each buffer a `SPA_META_Cursor` area,
+    /// sized for any image up to [`CURSOR_SIDE_MAX`] square.
+    fn build_cursor_meta_pod() -> Option<Vec<u8>> {
+        use libspa::{
+            pod::{self, ChoiceValue, Value, serialize::PodSerializer},
+            utils::{Choice, ChoiceEnum, ChoiceFlags, Id},
+        };
+
+        let size = |side: usize| i32::try_from(cursor_area(side)).ok();
+        let mut buffer = Vec::<u8>::with_capacity(128);
+        let mut cursor = std::io::Cursor::new(&mut buffer);
+        let result = PodSerializer::serialize(
+            &mut cursor,
+            &Value::Object(pod::Object {
+                type_: libspa::sys::SPA_TYPE_OBJECT_ParamMeta,
+                id: libspa::sys::SPA_PARAM_Meta,
+                properties: vec![
+                    pod::Property {
+                        key: libspa::sys::SPA_PARAM_META_type,
+                        flags: pod::PropertyFlags::empty(),
+                        value: Value::Id(Id(libspa::sys::SPA_META_Cursor)),
+                    },
+                    pod::Property {
+                        key: libspa::sys::SPA_PARAM_META_size,
+                        flags: pod::PropertyFlags::empty(),
+                        value: Value::Choice(ChoiceValue::Int(Choice(
+                            ChoiceFlags::empty(),
+                            ChoiceEnum::Range {
+                                default: size(CURSOR_SIDE_MAX)?,
+                                min: size(1)?,
+                                max: size(CURSOR_SIDE_MAX)?,
+                            },
+                        ))),
+                    },
+                ],
+            }),
+        );
+        match result {
+            Ok((_cursor, _)) => Some(buffer),
+            Err(e) => {
+                tracing::error!("Failed to serialize cursor meta pod: {:?}", e);
+                None
+            }
+        }
+    }
+
     /// Get the PipeWire node ID for this stream.
     pub fn node_id(&self) -> u32 {
         self.node_id
@@ -353,6 +408,7 @@ impl PipeWireVideoStream {
         format: u32,
         transform: FrameTransform,
         presentation_time: Option<Duration>,
+        cursor: Option<&FrameCursor>,
     ) -> Result<(), PortalError> {
         // pipewire-rs's safe `Buffer` gives no way to write a buffer's
         // metadata, so the buffer is taken and handed back through the raw API.
@@ -370,7 +426,15 @@ impl PipeWireVideoStream {
             ));
         }
 
-        let header = FrameMeta::new(transform, self.sequence, presentation_time);
+        if self.resend_cursor.swap(false, Ordering::Relaxed) {
+            self.cursor_sent = None;
+        }
+        let send_image = cursor.is_some_and(|cursor| self.cursor_sent != Some(cursor.image_serial));
+        let header = FrameMeta {
+            cursor,
+            send_image,
+            ..FrameMeta::new(transform, self.sequence, presentation_time)
+        };
         self.sequence += 1;
         let filled = fill_buffer(pw_buffer, data, width, height, stride, format, header);
 
@@ -383,7 +447,11 @@ impl PipeWireVideoStream {
         unsafe {
             self.stream.queue_raw_buffer(pw_buffer);
         }
-        filled
+        filled.map(|image_sent| {
+            if image_sent && let Some(cursor) = cursor {
+                self.cursor_sent = Some(cursor.image_serial);
+            }
+        })
     }
 
     /// Disconnect and clean up the stream.
@@ -395,7 +463,11 @@ impl PipeWireVideoStream {
 
 /// What a buffer's metadata says about its frame.
 #[derive(Clone, Copy)]
-struct FrameMeta {
+struct FrameMeta<'a> {
+    /// The pointer, for streams that carry it.
+    cursor: Option<&'a FrameCursor>,
+    /// Whether the consumer needs the pointer's image again.
+    send_image: bool,
     /// The transform the frame declares.
     transform: FrameTransform,
     /// Counts the stream's frames.
@@ -404,12 +476,14 @@ struct FrameMeta {
     pts: i64,
 }
 
-impl FrameMeta {
+impl FrameMeta<'_> {
     fn new(transform: FrameTransform, sequence: u64, presentation_time: Option<Duration>) -> Self {
         let pts = presentation_time
             .and_then(|time| i64::try_from(time.as_nanos()).ok())
             .unwrap_or(-1);
         Self {
+            cursor: None,
+            send_image: false,
             transform,
             sequence,
             pts,
@@ -420,7 +494,9 @@ impl FrameMeta {
 /// Copy a frame into a dequeued buffer's first data block, set its chunk, and
 /// write `transform` into its `SPA_META_VideoTransform` and `header` into its
 /// `SPA_META_Header` when it has them: a consumer that didn't take a meta param
-/// gets buffers without it.
+/// gets buffers without it. An empty `data` with a pointer is a cursor-only
+/// update: a corrupted, zero-size chunk, as Mutter sends them. Returns whether
+/// the pointer's image was written.
 #[expect(
     unsafe_code,
     reason = "a dequeued buffer's data, chunk and metadata are reached through raw SPA pointers"
@@ -432,8 +508,8 @@ fn fill_buffer(
     height: u32,
     stride: u32,
     format: u32,
-    header: FrameMeta,
-) -> Result<(), PortalError> {
+    header: FrameMeta<'_>,
+) -> Result<bool, PortalError> {
     // SAFETY: `pw_buffer` is non-null and dequeued, so the `spa_buffer` it
     // points at, with its data blocks, chunks and metadata, is valid and ours
     // until it's queued again.
@@ -458,6 +534,7 @@ fn fill_buffer(
     // from `data`, which nothing else touches while the buffer is dequeued.
     let dest =
         unsafe { std::slice::from_raw_parts_mut(block.data.cast::<u8>(), block.maxsize as usize) };
+    let cursor_only = data.is_empty() && header.cursor.is_some();
     let copy_len = data.len().min(dest.len());
     dest[..copy_len].copy_from_slice(&data[..copy_len]);
     if crate::types::wl_shm_format_needs_rb_swap(format) {
@@ -468,8 +545,14 @@ fn fill_buffer(
         // SAFETY: a data block's chunk is valid as long as its buffer is.
         let chunk = unsafe { &mut *block.chunk };
         chunk.offset = 0;
-        chunk.size = stride * height;
+        chunk.size = if cursor_only { 0 } else { stride * height };
         chunk.stride = stride as i32;
+        // A recycled buffer keeps the last chunk's flags.
+        chunk.flags = if cursor_only {
+            libspa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32
+        } else {
+            0
+        };
     }
 
     let meta_size = std::mem::size_of::<libspa::sys::spa_meta_videotransform>();
@@ -510,7 +593,126 @@ fn fill_buffer(
         written.dts_offset = 0;
         written.seq = header.sequence;
     }
-    Ok(())
+
+    Ok(header
+        .cursor
+        .is_some_and(|cursor| write_cursor(spa_buffer, cursor, header.send_image)))
+}
+
+/// View a pod `PodSerializer` just wrote as a `Pod`, for `connect()`.
+#[expect(
+    unsafe_code,
+    reason = "SPA pod pointer cast requires unsafe; alignment is validated by libspa serializer"
+)]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "SPA pod alignment is validated by libspa"
+)]
+fn pod_from(bytes: &[u8]) -> &libspa::pod::Pod {
+    // SAFETY: the bytes are a serialized pod, and the reference borrows them.
+    unsafe { libspa::pod::Pod::from_raw(bytes.as_ptr().cast::<libspa::sys::spa_pod>()) }
+}
+
+/// The bytes a cursor meta area needs for an image `side` pixels square.
+const fn cursor_area(side: usize) -> usize {
+    std::mem::size_of::<libspa::sys::spa_meta_cursor>()
+        + std::mem::size_of::<libspa::sys::spa_meta_bitmap>()
+        + side * side * 4
+}
+
+/// Write the pointer into a buffer's `SPA_META_Cursor`, when it has one.
+/// Returns whether its image went with it.
+#[expect(
+    unsafe_code,
+    reason = "a dequeued buffer's metadata is reached through raw SPA pointers"
+)]
+fn write_cursor(
+    spa_buffer: *mut libspa::sys::spa_buffer,
+    cursor: &FrameCursor,
+    send_image: bool,
+) -> bool {
+    // SAFETY: the caller's `spa_buffer` is valid while its buffer is dequeued,
+    // and the function returns null or one of its metas.
+    let meta =
+        unsafe { libspa::sys::spa_buffer_find_meta(spa_buffer, libspa::sys::SPA_META_Cursor) };
+    if meta.is_null() {
+        return false;
+    }
+    // SAFETY: as above, `meta` points at a `spa_meta` of this buffer.
+    let (data, size) = unsafe { ((*meta).data, (*meta).size as usize) };
+    let head = std::mem::size_of::<libspa::sys::spa_meta_cursor>();
+    if data.is_null() || size < head {
+        return false;
+    }
+    let image = cursor
+        .image
+        .as_deref()
+        .filter(|_| cursor.inside && send_image);
+    let image_fits = image.is_some_and(|image| {
+        size >= head + std::mem::size_of::<libspa::sys::spa_meta_bitmap>() + image.pixels.len()
+    });
+    // SAFETY: the area holds at least a `spa_meta_cursor`, and SPA aligns meta
+    // areas to 8 bytes.
+    let written = unsafe { &mut *data.cast::<libspa::sys::spa_meta_cursor>() };
+    // An id of 0 is SPA's "no new cursor data", which Mutter and KWin also send
+    // when the pointer isn't on the stream.
+    written.id = u32::from(cursor.inside);
+    written.flags = 0;
+    written.position = libspa::sys::spa_point {
+        x: if cursor.inside { cursor.position.0 } else { 0 },
+        y: if cursor.inside { cursor.position.1 } else { 0 },
+    };
+    let hotspot = cursor
+        .image
+        .as_deref()
+        .map_or((0, 0), |image| image.hotspot);
+    written.hotspot = libspa::sys::spa_point {
+        x: hotspot.0,
+        y: hotspot.1,
+    };
+    written.bitmap_offset = 0;
+    let Some(image) = image else {
+        return false;
+    };
+    if !image_fits {
+        tracing::warn!(
+            width = image.width,
+            height = image.height,
+            "The cursor image doesn't fit the consumer's cursor meta"
+        );
+        return false;
+    }
+    written.bitmap_offset = head as u32;
+    // SAFETY: `image_fits` checked the area holds the bitmap header and pixels
+    // after the cursor struct.
+    unsafe { write_bitmap(data.cast::<u8>().add(head), image) };
+    true
+}
+
+/// Write a `spa_meta_bitmap` and its pixels at `at`.
+///
+/// # Safety
+///
+/// `at` must be 4-byte aligned and have room for the header and the pixels.
+#[expect(unsafe_code, reason = "writes into a buffer's metadata area")]
+unsafe fn write_bitmap(at: *mut u8, image: &CursorImage) {
+    let offset = std::mem::size_of::<libspa::sys::spa_meta_bitmap>();
+    // SAFETY: the caller guarantees alignment and room.
+    unsafe {
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "the caller's alignment covers the header's 4-byte fields"
+        )]
+        let bitmap = &mut *at.cast::<libspa::sys::spa_meta_bitmap>();
+        bitmap.format = libspa::sys::SPA_VIDEO_FORMAT_BGRA;
+        bitmap.size = libspa::sys::spa_rectangle {
+            width: image.width,
+            height: image.height,
+        };
+        bitmap.stride = (image.width * 4) as i32;
+        bitmap.offset = offset as u32;
+        std::ptr::copy_nonoverlapping(image.pixels.as_ptr(), at.add(offset), image.pixels.len());
+    }
 }
 
 #[cfg(test)]
@@ -524,6 +726,7 @@ mod tests {
             width: 1920,
             height: 1080,
             framerate: 30,
+            cursor_metadata: false,
         };
         assert_eq!(config.width, 1920);
         assert_eq!(config.height, 1080);

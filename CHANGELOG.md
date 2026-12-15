@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The `Metadata` cursor mode**, with `ext-image-copy-capture-v1` cursor sessions: The pointer's
+  position, hotspot and image go beside each PipeWire buffer as `SPA_META_Cursor` and with each
+  direct channel frame as `RawFrame::cursor`, and pointer changes on a still screen arrive as
+  cursor-only updates. It was advertised before and never sent.
+
 - **Frames carry the compositor's presentation time**, from `ext-image-copy-capture`'s
   `presentation_time` event or `wlr-screencopy`'s `ready`. It's each PipeWire buffer's
   `SPA_META_Header` timestamp and each direct channel frame's `RawFrame::presentation_time`, and
@@ -19,8 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `PipeWireManager::queue_buffer` takes the frame's presentation time, and
   `PortalHealthEvent::FrameCaptured` and `RawFrame` each have a new field (`content_age` and
   `presentation_time`).
+- **Breaking:** `StreamConfig` has a new `cursor_metadata` field, `queue_buffer` also takes the
+  frame's cursor, and `RawFrame` carries it in `cursor`. A `RawFrame` with a cursor and no `data`
+  is a cursor-only update.
 
 ### Fixed
+
+- **A seat that loses its pointer releases it.** A later pointer is picked up again.
 
 - **`capture_latency` is timed from each frame's own request.** With
   `ext-image-copy-capture-v1`, only the first request recorded when it was sent, so the value

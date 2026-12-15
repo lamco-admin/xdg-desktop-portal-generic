@@ -189,6 +189,7 @@ async fn each_buffer_carries_its_frames_transform_and_presentation_time() {
             width: WIDTH,
             height: HEIGHT,
             framerate: 30,
+            cursor_metadata: false,
         })
         .await
         .expect("portal stream");
@@ -221,6 +222,7 @@ async fn each_buffer_carries_its_frames_transform_and_presentation_time() {
                 XRGB8888,
                 transform,
                 presentation_time,
+                None,
             );
             received = seen
                 .recv_timeout(Duration::from_millis(50))
@@ -258,6 +260,7 @@ async fn live_compositor_presentation_time_reaches_the_consumer() {
             width: output.width,
             height: output.height,
             framerate: 60,
+            cursor_metadata: false,
         })
         .await
         .expect("portal stream")

@@ -119,6 +119,7 @@ impl CaptureBackend for ExtCaptureBackend {
                 width: source.width,
                 height: source.height,
                 framerate: 30,
+                cursor_metadata: cursor_mode == CursorMode::Metadata,
             };
 
             let stream_ids = {

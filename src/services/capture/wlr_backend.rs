@@ -117,6 +117,7 @@ impl CaptureBackend for WlrCaptureBackend {
                 width: source.width,
                 height: source.height,
                 framerate: 30,
+                cursor_metadata: false,
             };
 
             let stream_ids = {

@@ -108,7 +108,9 @@ pub use types::{
 };
 pub use wayland::{
     TransientOutputConfig, TransientOutputResult, TransientOutputState,
-    globals::AvailableProtocols as WaylandProtocols, screencopy::RawFrame,
+    cursor::{CursorImage, FrameCursor},
+    globals::AvailableProtocols as WaylandProtocols,
+    screencopy::RawFrame,
 };
 
 /// The portal backend service.
