@@ -9,6 +9,8 @@
 //! stream-creation time.
 
 use std::{
+    cell::Cell,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -55,11 +57,116 @@ pub struct StreamConfig {
 
 /// What a stream's listener writes to.
 struct ListenerData {
+    /// The shape and pixel order the consumer negotiated.
+    negotiated: Rc<Cell<Option<Layout>>>,
+    /// Whether the stream is running. A buffer queued before that starts no
+    /// cycle, so nothing would carry it to the consumer.
+    streaming: Rc<Cell<bool>>,
+    /// The meta params, sent again with the buffer params for each format.
+    meta_params: Vec<Vec<u8>>,
     resend_cursor: Arc<AtomicBool>,
     frame_interval: Arc<AtomicU64>,
     /// The interval of the offered rate, which applies until a consumer
     /// negotiates one.
     offered_interval: u64,
+}
+
+/// A picture's size and SPA pixel format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Layout {
+    width: u32,
+    height: u32,
+    format: u32,
+}
+
+impl Layout {
+    /// The layout of a frame's own bytes. Screen content is opaque, so the
+    /// formats with alpha are offered as the ones that ignore it.
+    fn of(frame: &RawFrame) -> Self {
+        let format = if crate::types::wl_shm_format_needs_rb_swap(frame.format_raw) {
+            libspa::sys::SPA_VIDEO_FORMAT_RGBx
+        } else {
+            libspa::sys::SPA_VIDEO_FORMAT_BGRx
+        };
+        Self {
+            width: frame.width,
+            height: frame.height,
+            format,
+        }
+    }
+
+    /// Whether a consumer that negotiated `self` can take a frame of `frame`'s
+    /// layout: The same size, in the frame's own pixel order or in `BGRx`,
+    /// which is offered beside it.
+    fn takes(self, frame: Self) -> bool {
+        (self.width, self.height) == (frame.width, frame.height)
+            && (self.format == frame.format || self.format == libspa::sys::SPA_VIDEO_FORMAT_BGRx)
+    }
+}
+
+/// The layout a negotiated format fixes.
+fn negotiated_layout(format: &libspa::pod::Pod) -> Option<Layout> {
+    let mut info = libspa::param::video::VideoInfoRaw::new();
+    info.parse(format).ok()?;
+    let size = info.size();
+    Some(Layout {
+        width: size.width,
+        height: size.height,
+        format: info.format().as_raw(),
+    })
+}
+
+/// The buffer param for a negotiated layout: One block of four bytes a pixel.
+fn buffers_pod(layout: Layout) -> Option<Vec<u8>> {
+    use libspa::{
+        pod::{self, ChoiceValue, Value, serialize::PodSerializer},
+        utils::{Choice, ChoiceEnum, ChoiceFlags},
+    };
+
+    let property = |key, value| pod::Property {
+        key,
+        flags: pod::PropertyFlags::empty(),
+        value,
+    };
+    let stride = i32::try_from(layout.width.checked_mul(4)?).ok()?;
+    let size = stride.checked_mul(i32::try_from(layout.height).ok()?)?;
+    let mut buffer = Vec::new();
+    PodSerializer::serialize(
+        &mut std::io::Cursor::new(&mut buffer),
+        &Value::Object(pod::Object {
+            type_: libspa::sys::SPA_TYPE_OBJECT_ParamBuffers,
+            id: libspa::sys::SPA_PARAM_Buffers,
+            properties: vec![
+                property(
+                    libspa::sys::SPA_PARAM_BUFFERS_buffers,
+                    Value::Choice(ChoiceValue::Int(Choice(
+                        ChoiceFlags::empty(),
+                        ChoiceEnum::Range {
+                            default: 4,
+                            min: 2,
+                            max: 8,
+                        },
+                    ))),
+                ),
+                property(libspa::sys::SPA_PARAM_BUFFERS_blocks, Value::Int(1)),
+                property(libspa::sys::SPA_PARAM_BUFFERS_size, Value::Int(size)),
+                property(libspa::sys::SPA_PARAM_BUFFERS_stride, Value::Int(stride)),
+                property(
+                    libspa::sys::SPA_PARAM_BUFFERS_dataType,
+                    Value::Choice(ChoiceValue::Int(Choice(
+                        ChoiceFlags::empty(),
+                        ChoiceEnum::Flags {
+                            default: (1 << libspa::sys::SPA_DATA_MemFd)
+                                | (1 << libspa::sys::SPA_DATA_MemPtr),
+                            flags: vec![],
+                        },
+                    ))),
+                ),
+            ],
+        }),
+    )
+    .ok()?;
+    Some(buffer)
 }
 
 /// The time between frames at `num`/`denom` frames a second, in nanoseconds.
@@ -91,8 +198,19 @@ pub struct PipeWireVideoStream {
     resend_cursor: Arc<AtomicBool>,
     /// The serial of the cursor image the consumer was last sent.
     cursor_sent: Option<u64>,
-    /// Damage of frames that found no buffer, for the next one that does.
+    /// Damage of frames that never went out, for the next one that does.
     unsent_damage: Damage,
+    /// The newest frame, while the consumer hasn't negotiated its layout or
+    /// has no buffer free for it.
+    held: Option<RawFrame>,
+    /// The layout the offered format has.
+    offered: Layout,
+    /// The layout the consumer negotiated.
+    negotiated: Rc<Cell<Option<Layout>>>,
+    /// Whether the stream is running.
+    streaming: Rc<Cell<bool>>,
+    /// The highest frame rate offered.
+    framerate: u32,
     /// The time between frames the consumer negotiated, in nanoseconds.
     frame_interval: Arc<AtomicU64>,
     /// The underlying PipeWire stream.
@@ -110,7 +228,7 @@ impl PipeWireVideoStream {
     /// Create and connect a new video source stream.
     ///
     /// The stream is created with `media.class=Video/Source` and connected
-    /// as an output direction with `ALLOC_BUFFERS` flag.
+    /// as an output direction, with buffers PipeWire allocates.
     pub fn create(
         core: &pipewire::core::CoreBox<'_>,
         config: &StreamConfig,
@@ -146,23 +264,44 @@ impl PipeWireVideoStream {
         )]
         let stream: StreamBox<'static> = unsafe { std::mem::transmute(stream) };
 
+        let param_bytes = Self::connect_params(config)?;
+        let negotiated = Rc::new(Cell::new(None));
+        let streaming = Rc::new(Cell::new(false));
+        let mut params: Vec<_> = param_bytes.iter().map(|bytes| pod_from(bytes)).collect();
+
         let resend_cursor = Arc::new(AtomicBool::new(false));
         let offered_interval = interval_nanos(config.framerate.max(1), 1).unwrap_or(0);
         let frame_interval = Arc::new(AtomicU64::new(offered_interval));
         let listener = stream
             .add_local_listener_with_user_data(ListenerData {
+                negotiated: Rc::clone(&negotiated),
+                streaming: Rc::clone(&streaming),
+                meta_params: param_bytes[1..].to_vec(),
                 resend_cursor: Arc::clone(&resend_cursor),
                 frame_interval: Arc::clone(&frame_interval),
                 offered_interval,
             })
             .state_changed(|_stream, data, _old, new| {
-                if matches!(new, pipewire::stream::StreamState::Streaming) {
+                let streaming = matches!(new, pipewire::stream::StreamState::Streaming);
+                data.streaming.set(streaming);
+                if streaming {
                     data.resend_cursor.store(true, Ordering::Relaxed);
                 }
             })
-            .param_changed(|_stream, data, id, param| {
+            .param_changed(|stream, data, id, param| {
                 if id != libspa::sys::SPA_PARAM_Format {
                     return;
+                }
+                let layout = param.and_then(negotiated_layout);
+                data.negotiated.set(layout);
+                if let Some(buffers) = layout.and_then(buffers_pod) {
+                    let mut params: Vec<_> = std::iter::once(&buffers)
+                        .chain(&data.meta_params)
+                        .map(|bytes| pod_from(bytes))
+                        .collect();
+                    if let Err(e) = stream.update_params(&mut params) {
+                        tracing::warn!(error = %e, "Failed to set the buffer params");
+                    }
                 }
                 // No format means the consumer left.
                 let interval = param
@@ -173,12 +312,9 @@ impl PipeWireVideoStream {
             })
             .register()
             .map_err(|e| PortalError::PipeWire(format!("Failed to listen to stream: {e}")))?;
-        let param_bytes = Self::connect_params(config)?;
-        let mut params: Vec<_> = param_bytes.iter().map(|bytes| pod_from(bytes)).collect();
-
         // Connect as an output (we produce frames).
-        // MAP_BUFFERS: we want CPU-accessible buffers to copy screencopy data into.
-        // ALLOC_BUFFERS: PipeWire allocates the buffer pool.
+        // MAP_BUFFERS: PipeWire allocates the buffers and maps them for us to
+        // copy frames into.
         // DRIVER: this stream drives the graph timing (it's a live source).
         // The meta params give every buffer areas for the frame's transform,
         // timestamp, damage and pointer.
@@ -186,7 +322,7 @@ impl PipeWireVideoStream {
             .connect(
                 libspa::utils::Direction::Output,
                 None,
-                StreamFlags::MAP_BUFFERS | StreamFlags::ALLOC_BUFFERS | StreamFlags::DRIVER,
+                StreamFlags::MAP_BUFFERS | StreamFlags::DRIVER,
                 &mut params,
             )
             .map_err(|e| PortalError::PipeWire(format!("Failed to connect stream: {e}")))?;
@@ -201,6 +337,15 @@ impl PipeWireVideoStream {
             resend_cursor,
             cursor_sent: None,
             unsent_damage: Damage::Whole,
+            held: None,
+            offered: Layout {
+                width: config.width,
+                height: config.height,
+                format: libspa::sys::SPA_VIDEO_FORMAT_BGRx,
+            },
+            negotiated,
+            streaming,
+            framerate: config.framerate,
             frame_interval,
             stream,
             node_id,
@@ -217,7 +362,14 @@ impl PipeWireVideoStream {
         let mut params = vec![
             built(
                 "video format",
-                Self::build_video_format_pod(config.width, config.height, config.framerate),
+                Self::build_video_format_pod(
+                    Layout {
+                        width: config.width,
+                        height: config.height,
+                        format: libspa::sys::SPA_VIDEO_FORMAT_BGRx,
+                    },
+                    config.framerate,
+                ),
             )?,
             built(
                 "video transform meta",
@@ -246,11 +398,16 @@ impl PipeWireVideoStream {
     /// Creates an Object pod with SPA_TYPE_OBJECT_Format containing:
     /// - mediaType = video
     /// - mediaSubtype = raw
-    /// - format = BGRx
+    /// - format = the layout's, or BGRx
     /// - size = width x height
     /// - framerate = 0/1, so a variable rate
     /// - maxFramerate = 1/1 to num/1, num/1 by default
-    fn build_video_format_pod(width: u32, height: u32, framerate: u32) -> Option<Vec<u8>> {
+    fn build_video_format_pod(layout: Layout, framerate: u32) -> Option<Vec<u8>> {
+        let Layout {
+            width,
+            height,
+            format,
+        } = layout;
         use libspa::{
             pod::{self, Value, serialize::PodSerializer},
             utils::Id,
@@ -269,8 +426,19 @@ impl PipeWireVideoStream {
         // SPA media type and subtype IDs
         let spa_media_type_video = libspa::sys::SPA_MEDIA_TYPE_video;
         let spa_media_subtype_raw = libspa::sys::SPA_MEDIA_SUBTYPE_raw;
-        // SPA video format BGRx
-        let spa_video_format_bgrx = libspa::sys::SPA_VIDEO_FORMAT_BGRx;
+        // The frames' own order, with BGRx for a consumer that only takes that.
+        let bgrx = libspa::sys::SPA_VIDEO_FORMAT_BGRx;
+        let formats = if format == bgrx {
+            Value::Id(Id(bgrx))
+        } else {
+            Value::Choice(pod::ChoiceValue::Id(libspa::utils::Choice(
+                libspa::utils::ChoiceFlags::empty(),
+                libspa::utils::ChoiceEnum::Enum {
+                    default: Id(format),
+                    alternatives: vec![Id(format), Id(bgrx)],
+                },
+            )))
+        };
 
         let max_framerate = libspa::utils::Fraction {
             num: framerate.max(1),
@@ -299,7 +467,7 @@ impl PipeWireVideoStream {
                     pod::Property {
                         key: spa_format_video_format,
                         flags: pod::PropertyFlags::empty(),
-                        value: Value::Id(Id(spa_video_format_bgrx)),
+                        value: formats,
                     },
                     pod::Property {
                         key: spa_format_video_size,
@@ -487,23 +655,79 @@ impl PipeWireVideoStream {
 
     /// Queue a frame into the stream.
     ///
-    /// Dequeues a buffer from PipeWire, copies the frame data in, writes its
-    /// metadata and queues the buffer back. When there's no buffer to put it
-    /// in, its damage is carried over to the next frame that gets one.
-    ///
-    /// The stream always advertises `BGRx` (see `build_video_format_pod`);
-    /// `format_raw` is the `wl_shm` format the compositor actually delivered,
-    /// used to normalize the copied bytes to that declared order when they
-    /// differ (e.g. `xbgr8888` on wlroots + virtio-gpu, which is RGBx in
-    /// memory).
-    pub fn queue_frame(&mut self, frame: &RawFrame) -> Result<(), PortalError> {
+    /// The stream's format follows the frame's size and pixel order, so a
+    /// rotated or resized output renegotiates it. A frame the consumer can't
+    /// take yet, for its format or for want of a free buffer, is held and goes
+    /// out later, unless a newer one replaces it; its damage is
+    /// carried over either way.
+    pub fn queue_frame(&mut self, frame: RawFrame) -> Result<(), PortalError> {
+        if frame.data.is_empty() {
+            // A pointer update goes with the held frame, or on its own.
+            return match &mut self.held {
+                Some(held) => {
+                    held.cursor = frame.cursor;
+                    Ok(())
+                }
+                None => self.send(&frame).map(drop),
+            };
+        }
+        let layout = Layout::of(&frame);
+        if layout != self.offered {
+            self.offer(layout)?;
+        }
+        if let Some(replaced) = self.held.replace(frame) {
+            self.unsent_damage
+                .add(&Damage::of_frame(&replaced.damage_regions));
+        }
+        self.flush()
+    }
+
+    /// Send the held frame if the consumer can take it now.
+    pub(super) fn flush(&mut self) -> Result<(), PortalError> {
+        let Some(frame) = self.held.take() else {
+            return Ok(());
+        };
+        match self.send(&frame) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                self.held = Some(frame);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Offer the format again with another layout.
+    fn offer(&mut self, layout: Layout) -> Result<(), PortalError> {
+        let format = Self::build_video_format_pod(layout, self.framerate).ok_or_else(|| {
+            PortalError::PipeWire("Failed to build SPA video format pod".to_string())
+        })?;
+        tracing::debug!(node_id = self.node_id, ?layout, "Offering a new format");
+        self.stream
+            .update_params(&mut [pod_from(&format)])
+            .map_err(|e| PortalError::PipeWire(format!("Failed to offer a new format: {e}")))?;
+        self.offered = layout;
+        self.unsent_damage = Damage::Whole;
+        Ok(())
+    }
+
+    /// Put a frame or a pointer update into a free buffer. `Ok(false)` means
+    /// the consumer can't take it now.
+    fn send(&mut self, frame: &RawFrame) -> Result<bool, PortalError> {
         // A new consumer has neither the cursor image nor the picture.
         if self.resend_cursor.swap(false, Ordering::Relaxed) {
             self.cursor_sent = None;
             self.unsent_damage = Damage::Whole;
         }
         let cursor = frame.cursor.as_ref();
-        let cursor_only = frame.data.is_empty() && cursor.is_some();
+        let cursor_only = frame.data.is_empty();
+        let Some(negotiated) = self.negotiated.get().filter(|_| self.streaming.get()) else {
+            return Ok(false);
+        };
+        let layout = Layout::of(frame);
+        if !cursor_only && !negotiated.takes(layout) {
+            return Ok(false);
+        }
         let damage = if cursor_only {
             Damage::nothing()
         } else {
@@ -523,12 +747,7 @@ impl PipeWireVideoStream {
         )]
         let pw_buffer = unsafe { self.stream.dequeue_raw_buffer() };
         if pw_buffer.is_null() {
-            if !cursor_only {
-                self.unsent_damage = damage;
-            }
-            return Err(PortalError::PipeWire(
-                "No buffer available from PipeWire stream".to_string(),
-            ));
+            return Ok(false);
         }
 
         let send_image = cursor.is_some_and(|cursor| self.cursor_sent != Some(cursor.image_serial));
@@ -549,7 +768,7 @@ impl PipeWireVideoStream {
             frame.width,
             frame.height,
             frame.stride,
-            frame.format_raw,
+            !cursor_only && negotiated.format != layout.format,
             header,
         );
 
@@ -562,18 +781,14 @@ impl PipeWireVideoStream {
         unsafe {
             self.stream.queue_raw_buffer(pw_buffer);
         }
+        let image_sent = filled?;
         if !cursor_only {
-            self.unsent_damage = if filled.is_ok() {
-                Damage::nothing()
-            } else {
-                damage
-            };
+            self.unsent_damage = Damage::nothing();
         }
-        filled.map(|image_sent| {
-            if image_sent && let Some(cursor) = cursor {
-                self.cursor_sent = Some(cursor.image_serial);
-            }
-        })
+        if image_sent && let Some(cursor) = cursor {
+            self.cursor_sent = Some(cursor.image_serial);
+        }
+        Ok(true)
     }
 
     /// Disconnect and clean up the stream.
@@ -632,7 +847,7 @@ fn fill_buffer(
     width: u32,
     height: u32,
     stride: u32,
-    format: u32,
+    swap_red_and_blue: bool,
     header: FrameMeta<'_>,
 ) -> Result<bool, PortalError> {
     // SAFETY: `pw_buffer` is non-null and dequeued, so the `spa_buffer` it
@@ -660,9 +875,21 @@ fn fill_buffer(
     let dest =
         unsafe { std::slice::from_raw_parts_mut(block.data.cast::<u8>(), block.maxsize as usize) };
     let cursor_only = data.is_empty() && header.cursor.is_some();
-    let copy_len = data.len().min(dest.len());
+    if data.len() > dest.len() {
+        // A buffer left from a smaller layout: Nothing usable goes in it.
+        if !block.chunk.is_null() {
+            // SAFETY: a data block's chunk is valid as long as its buffer is.
+            let chunk = unsafe { &mut *block.chunk };
+            chunk.size = 0;
+            chunk.flags = libspa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32;
+        }
+        return Err(PortalError::PipeWire(
+            "PipeWire buffer is smaller than the frame".to_string(),
+        ));
+    }
+    let copy_len = data.len();
     dest[..copy_len].copy_from_slice(&data[..copy_len]);
-    if crate::types::wl_shm_format_needs_rb_swap(format) {
+    if swap_red_and_blue {
         crate::types::swap_rb_channels_in_place(&mut dest[..copy_len], width, height, stride);
     }
 
@@ -962,7 +1189,14 @@ mod tests {
         // Initialize PipeWire/SPA so the pod serializer works
         pipewire::init();
 
-        let pod = PipeWireVideoStream::build_video_format_pod(1920, 1080, 30);
+        let pod = PipeWireVideoStream::build_video_format_pod(
+            Layout {
+                width: 1920,
+                height: 1080,
+                format: libspa::sys::SPA_VIDEO_FORMAT_RGBx,
+            },
+            30,
+        );
         assert!(pod.is_some());
         let bytes = pod.unwrap();
         // The pod should have some reasonable size (header + properties)

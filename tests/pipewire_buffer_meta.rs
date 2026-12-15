@@ -233,6 +233,169 @@ fn consume(
     }
 }
 
+/// The format a consumer negotiated and the first bytes of one buffer's picture.
+#[derive(Debug, Default, Clone)]
+struct Picture {
+    size: (u32, u32),
+    format: u32,
+    stride: i32,
+    bytes: Vec<u8>,
+}
+
+/// Connects to `node_id`, taking BGRx or RGBx, and sends the first buffer it
+/// gets.
+fn consume_picture(node_id: u32, seen: mpsc::Sender<Picture>, stop: &mpsc::Receiver<()>) {
+    let mainloop = pipewire::main_loop::MainLoopBox::new(None).expect("main loop");
+    let context = pipewire::context::ContextBox::new(mainloop.loop_(), None).expect("context");
+    let core = context.connect(None).expect("a running PipeWire daemon");
+    let stream = StreamBox::new(
+        &core,
+        "picture-test",
+        properties! {
+            "media.type" => "Video",
+            "media.category" => "Capture",
+            "media.role" => "Screen",
+        },
+    )
+    .expect("consumer stream");
+    let _listener = stream
+        .add_local_listener_with_user_data((Picture::default(), seen))
+        .param_changed(|_stream, (picture, _), id, param| {
+            let Some(param) = param.filter(|_| id == libspa::sys::SPA_PARAM_Format) else {
+                return;
+            };
+            let mut info = libspa::param::video::VideoInfoRaw::new();
+            if info.parse(param).is_ok() {
+                picture.size = (info.size().width, info.size().height);
+                picture.format = info.format().as_raw();
+            }
+        })
+        .process(|stream, (picture, seen)| {
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let Some(data) = buffer.datas_mut().first_mut() else {
+                return;
+            };
+            let (stride, length) = (data.chunk().stride(), data.chunk().size() as usize);
+            if let Some(bytes) = data.data().and_then(|bytes| bytes.get(..length)) {
+                let _ = seen.send(Picture {
+                    stride,
+                    bytes: bytes.to_vec(),
+                    ..picture.clone()
+                });
+            }
+        })
+        .register()
+        .expect("listener");
+    let format = picture_format();
+    stream
+        .connect(
+            Direction::Input,
+            Some(node_id),
+            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
+            &mut [Pod::from_bytes(&format).expect("format pod")],
+        )
+        .expect("connect to the portal's stream");
+    while stop.try_recv().is_err() {
+        mainloop
+            .loop_()
+            .iterate(Timeout::Finite(Duration::from_millis(10)));
+    }
+}
+
+/// An EnumFormat for BGRx or RGBx video of any size and rate.
+fn picture_format() -> Vec<u8> {
+    let property = |key, value| pod::Property {
+        key,
+        flags: pod::PropertyFlags::empty(),
+        value,
+    };
+    let formats = [
+        libspa::sys::SPA_VIDEO_FORMAT_BGRx,
+        libspa::sys::SPA_VIDEO_FORMAT_RGBx,
+    ];
+    let mut bytes = Vec::new();
+    PodSerializer::serialize(
+        std::io::Cursor::new(&mut bytes),
+        &Value::Object(pod::Object {
+            type_: libspa::sys::SPA_TYPE_OBJECT_Format,
+            id: libspa::sys::SPA_PARAM_EnumFormat,
+            properties: vec![
+                property(
+                    libspa::sys::SPA_FORMAT_mediaType,
+                    Value::Id(Id(libspa::sys::SPA_MEDIA_TYPE_video)),
+                ),
+                property(
+                    libspa::sys::SPA_FORMAT_mediaSubtype,
+                    Value::Id(Id(libspa::sys::SPA_MEDIA_SUBTYPE_raw)),
+                ),
+                property(
+                    libspa::sys::SPA_FORMAT_VIDEO_format,
+                    Value::Choice(pod::ChoiceValue::Id(libspa::utils::Choice(
+                        libspa::utils::ChoiceFlags::empty(),
+                        libspa::utils::ChoiceEnum::Enum {
+                            default: Id(formats[0]),
+                            alternatives: formats.into_iter().map(Id).collect(),
+                        },
+                    ))),
+                ),
+            ],
+        }),
+    )
+    .expect("format pod");
+    bytes
+}
+
+/// A rotated or resized output gives frames of another shape than the stream
+/// started with, and some compositors give red first. The frame is queued once,
+/// before any consumer, as on a screen that then stays still.
+#[tokio::test]
+#[ignore = "needs a running PipeWire daemon"]
+async fn a_frame_of_another_shape_reaches_a_consumer_as_it_is() {
+    const XBGR8888: u32 = 0x3432_4258;
+    let manager = PipeWireManager::start().expect("PipeWire manager");
+    let node_id = manager
+        .create_stream(StreamConfig {
+            source_id: 2,
+            width: WIDTH,
+            height: HEIGHT,
+            framerate: 30,
+            cursor_metadata: false,
+        })
+        .await
+        .expect("portal stream")
+        .node_id;
+
+    let mut frame = RawFrame::default();
+    frame.node_id = node_id;
+    frame.width = HEIGHT;
+    frame.height = WIDTH;
+    frame.stride = HEIGHT * 4;
+    frame.format_raw = XBGR8888;
+    // Red 10, green 20, blue 30.
+    frame.data = [10, 20, 30, 0].repeat((WIDTH * HEIGHT) as usize);
+    manager.queue_frame(frame);
+
+    let (seen_tx, seen) = mpsc::channel();
+    let (stop_tx, stop) = mpsc::channel();
+    let consumer = thread::spawn(move || consume_picture(node_id, seen_tx, &stop));
+    let picture = seen.recv_timeout(Duration::from_secs(10));
+    let _ = stop_tx.send(());
+    consumer.join().expect("consumer thread");
+
+    let picture = picture.expect("the frame");
+    assert_eq!(picture.size, (HEIGHT, WIDTH));
+    assert_eq!(picture.stride, i32::try_from(HEIGHT * 4).expect("stride"));
+    assert_eq!(picture.bytes.len(), (WIDTH * HEIGHT * 4) as usize);
+    let expected = if picture.format == libspa::sys::SPA_VIDEO_FORMAT_RGBx {
+        [10, 20, 30]
+    } else {
+        [30, 20, 10]
+    };
+    assert_eq!(picture.bytes[..3], expected, "format {}", picture.format);
+}
+
 #[tokio::test]
 #[ignore = "needs a running PipeWire daemon"]
 async fn each_buffer_carries_its_frames_transform_and_presentation_time() {

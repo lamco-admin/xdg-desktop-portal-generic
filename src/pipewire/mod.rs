@@ -333,7 +333,7 @@ impl PipeWireManager {
                     PipeWireCommand::QueueFrame(frame) => {
                         let node_id = frame.node_id;
                         if let Some(pw_stream) = streams.get_mut(&node_id) {
-                            if let Err(e) = pw_stream.queue_frame(&frame) {
+                            if let Err(e) = pw_stream.queue_frame(*frame) {
                                 tracing::warn!(node_id, error = %e, "Failed to queue frame");
                             }
                         } else {
@@ -363,6 +363,13 @@ impl PipeWireManager {
             mainloop
                 .loop_()
                 .iterate(Timeout::Finite(Duration::from_millis(10)));
+
+            // Frames held for a format or a free buffer.
+            for (node_id, pw_stream) in &mut streams {
+                if let Err(e) = pw_stream.flush() {
+                    tracing::warn!(node_id, error = %e, "Failed to queue a held frame");
+                }
+            }
         }
 
         // Clean up all streams before dropping core/context

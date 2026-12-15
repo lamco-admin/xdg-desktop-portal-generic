@@ -34,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A rotated or resized output's frames keep their shape on PipeWire.** The stream's format was
+  set from the output's mode once, so frames of another size went into it as if they had that one.
+  The stream now renegotiates to each frame's size, offers the compositor's pixel order beside
+  `BGRx` (swapping red and blue only for a consumer that takes `BGRx`), and keeps the newest frame
+  until the consumer can take it, so a frame on a still screen isn't lost.
+
 - **Capture is paced to the negotiated frame rate.** Streams claimed a fixed 30 frames a second
   and the standalone portal captured as fast as the compositor answered, which on COSMIC is about
   100 a second on a still screen. Streams now offer a variable rate with a `maxFramerate` up to the
