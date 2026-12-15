@@ -13,7 +13,8 @@
 //! 4. For each frame:
 //!    a. `session.create_frame()` → new frame object
 //!    b. `frame.attach_buffer(wl_buffer)` — using SHM buffer matching constraints
-//!    c. `frame.damage_buffer(0, 0, width, height)` — full damage
+//!    c. `frame.damage_buffer(0, 0, width, height)` for a buffer that doesn't
+//!    hold a finished frame
 //!    d. `frame.capture()` — tell compositor to fill the buffer
 //!    e. Wait for `ready` or `failed` event
 //!    f. On `ready`: read pixels, send to PipeWire, destroy frame, go to 4a
@@ -189,6 +190,23 @@ pub struct ActiveExtCapture {
 }
 
 impl ActiveExtCapture {
+    /// Create a frame for the session, attach the buffer and ask for the
+    /// capture.
+    fn send_frame_request(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
+        let frame = self.session.create_frame(qh, node_id);
+        if let Some(buf) = &mut self.shm_buffer {
+            frame.attach_buffer(&buf.buffer);
+            if let Some((width, height)) = buf.begin_capture() {
+                frame.damage_buffer(0, 0, width, height);
+            }
+            self.capture_started = Some(Instant::now());
+            self.pending_presentation_time = None;
+            frame.capture();
+            tracing::trace!(node_id, "Sent ext frame capture request");
+        }
+        self.pending_frame = Some(frame);
+    }
+
     /// Whether only pacing holds this capture's next frame back. A session
     /// still waiting for its buffer constraints, a new one or one restarted for
     /// a mode change, gets its first frame from `on_session_done` once they're
@@ -751,19 +769,7 @@ impl ExtCaptureState {
             }
         }
 
-        // Create a frame, attach buffer, mark full damage, and capture
-        let frame = capture.session.create_frame(qh, node_id);
-
-        if let Some(buf) = &capture.shm_buffer {
-            frame.attach_buffer(&buf.buffer);
-            frame.damage_buffer(0, 0, format.width as i32, format.height as i32);
-            capture.capture_started = Some(Instant::now());
-            capture.pending_presentation_time = None;
-            frame.capture();
-            tracing::trace!(node_id, "Sent ext frame capture request");
-        }
-
-        capture.pending_frame = Some(frame);
+        capture.send_frame_request(node_id, qh);
     }
 
     /// Handle a `damage` event from a capture frame.
@@ -809,7 +815,7 @@ impl ExtCaptureState {
                 frame.destroy();
             }
 
-            let Some(buf) = &capture.shm_buffer else {
+            let Some(buf) = &mut capture.shm_buffer else {
                 tracing::error!(node_id, "ext frame ready but no SHM buffer");
                 if let Some(reply) = capture.screenshot_reply.take() {
                     let _ = reply.send(Err("No SHM buffer available".to_string()));
@@ -817,6 +823,7 @@ impl ExtCaptureState {
                 return;
             };
 
+            buf.capture_finished();
             let data = buf.read_pixels();
             let width = buf.format.width;
             let height = buf.format.height;
@@ -1140,19 +1147,7 @@ impl ExtCaptureState {
             stale.destroy();
         }
 
-        // Create next frame and attach existing buffer
-        let frame = capture.session.create_frame(qh, node_id);
-
-        if let Some(buf) = &capture.shm_buffer {
-            frame.attach_buffer(&buf.buffer);
-            let format = &buf.format;
-            frame.damage_buffer(0, 0, format.width as i32, format.height as i32);
-            capture.capture_started = Some(Instant::now());
-            capture.pending_presentation_time = None;
-            frame.capture();
-        }
-
-        capture.pending_frame = Some(frame);
+        capture.send_frame_request(node_id, qh);
         capture.next_request_due = Instant::now() + self.min_frame_interval;
     }
 

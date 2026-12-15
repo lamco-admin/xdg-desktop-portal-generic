@@ -202,9 +202,10 @@ impl CursorCapture {
         if let Some(hotspot) = self.pending_hotspot.take() {
             self.hotspot = hotspot;
         }
-        let Some(buffer) = &self.buffer else {
+        let Some(buffer) = &mut self.buffer else {
             return false;
         };
+        buffer.capture_finished();
         let format = &buffer.format;
         let image = upright_image(
             &buffer.read_pixels(),
@@ -251,13 +252,14 @@ impl CursorCapture {
                 }
             }
         }
-        let Some(buffer) = &self.buffer else {
+        let Some(buffer) = &mut self.buffer else {
             return;
         };
         let frame = self.capture.create_frame(qh, CursorImageKey(node_id));
         frame.attach_buffer(&buffer.buffer);
-        let size = |side: u32| i32::try_from(side).unwrap_or(i32::MAX);
-        frame.damage_buffer(0, 0, size(format.width), size(format.height));
+        if let Some((width, height)) = buffer.begin_capture() {
+            frame.damage_buffer(0, 0, width, height);
+        }
         frame.capture();
         self.frame = Some(frame);
     }

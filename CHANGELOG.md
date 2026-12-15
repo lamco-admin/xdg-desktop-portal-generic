@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Capture requests declare only the damage a buffer lacks.** Every `ext-image-copy-capture`
+  frame marked its whole buffer as changed, so a compositor copying by damage redid the whole
+  buffer each time. The whole buffer is now marked only when it doesn't hold a finished frame.
+
 - **A seat that loses its pointer releases it.** A later pointer is picked up again.
 
 - **`capture_latency` is timed from each frame's own request.** With

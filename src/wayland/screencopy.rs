@@ -69,6 +69,9 @@ pub struct ShmFrameBuffer {
     mmap_size: usize,
     /// The buffer format.
     pub format: BufferFormatInfo,
+    /// Whether the buffer holds a whole frame that the compositor finished,
+    /// which an ext-image-copy-capture request for it can rely on.
+    current: bool,
 }
 
 // SAFETY: The ShmFrameBuffer is only used on the Wayland event loop thread.
@@ -81,6 +84,26 @@ pub struct ShmFrameBuffer {
 unsafe impl Send for ShmFrameBuffer {}
 
 impl ShmFrameBuffer {
+    /// The damage to declare before capturing into this buffer, `None` for
+    /// none. ext-image-copy-capture-v1 asks for the damage accumulated since
+    /// the buffer was last captured, and the whole buffer on a first capture:
+    /// Nothing else writes to this buffer, so a finished frame has none, and
+    /// the compositor adds what changed on screen itself.
+    pub(super) fn begin_capture(&mut self) -> Option<(i32, i32)> {
+        let whole = !std::mem::replace(&mut self.current, false);
+        whole.then(|| {
+            (
+                i32::try_from(self.format.width).unwrap_or(i32::MAX),
+                i32::try_from(self.format.height).unwrap_or(i32::MAX),
+            )
+        })
+    }
+
+    /// The compositor finished a frame into this buffer.
+    pub(super) fn capture_finished(&mut self) {
+        self.current = true;
+    }
+
     /// Allocate a new SHM frame buffer.
     ///
     /// Creates a memfd, sizes it, mmaps it, and wraps it in wl_shm_pool + wl_buffer.
@@ -139,6 +162,7 @@ impl ShmFrameBuffer {
             mmap_ptr,
             mmap_size: size,
             format: *format,
+            current: false,
         })
     }
 
