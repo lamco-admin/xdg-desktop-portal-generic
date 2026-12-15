@@ -275,14 +275,40 @@ impl DmabufState {
             self.fixated = None;
             return false;
         };
-        match GbmDevice::open(&node) {
-            Ok(gbm) => self.gbm = Some(gbm),
+        let gbm = match GbmDevice::open(&node) {
+            Ok(gbm) => gbm,
             Err(e) => {
                 tracing::info!(error = %e, "DMA-BUF buffers aren't offered");
                 self.fixated = None;
                 return false;
             }
+        };
+        // What the compositor takes is no promise that the device allocates it,
+        // as on a virtual GPU: Offer only what a test buffer comes of.
+        let formats: Vec<OfferedFormat> = formats
+            .into_iter()
+            .filter_map(|mut format| {
+                format.modifiers.retain(|modifier| {
+                    gbm.allocate(offer.width, offer.height, format.drm, &[*modifier])
+                        .is_ok()
+                });
+                (!format.modifiers.is_empty()).then_some(format)
+            })
+            .collect();
+        if formats.is_empty() {
+            tracing::info!(
+                device = %node.display(),
+                "The device allocates none of the DMA-BUFs the compositor takes"
+            );
+            self.fixated = None;
+            return false;
         }
+        tracing::debug!(
+            formats = formats.len(),
+            modifiers = formats.iter().map(|f| f.modifiers.len()).sum::<usize>(),
+            "Offering DMA-BUFs"
+        );
+        self.gbm = Some(gbm);
         self.offer = Some(offer);
         self.formats = formats;
         true
