@@ -911,6 +911,7 @@ impl ExtCaptureState {
             frame.attach_buffer(&buf.buffer);
             let format = &buf.format;
             frame.damage_buffer(0, 0, format.width as i32, format.height as i32);
+            capture.capture_started = Some(Instant::now());
             frame.capture();
         }
 

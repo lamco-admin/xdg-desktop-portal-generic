@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`capture_latency` is timed from each frame's own request.** With
+  `ext-image-copy-capture-v1`, only the first request recorded when it was sent, so the value
+  grew for as long as the capture ran.
+
 ## [3.1.1] - 2026-12-13
 
 ### Fixed
