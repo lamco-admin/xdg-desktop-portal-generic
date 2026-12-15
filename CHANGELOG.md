@@ -34,6 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A PipeWire stream keeps going after its consumer pauses or runs it out of buffers.** Frames
+  were queued while paused, and then nothing ran the graph again; a consumer that held every buffer
+  got no more either. Frames are now queued only while streaming, every graph cycle is asked for,
+  and the newest frame goes out again after a restart or a wait for a buffer. On PipeWire 1.4 the
+  last picture before a still screen can still be lost after a consumer held every buffer.
+  The `pipewire` crate's `v0_3_34` feature is now enabled.
+
 - **A rotated or resized output's frames keep their shape on PipeWire.** The stream's format was
   set from the output's mode once, so frames of another size went into it as if they had that one.
   The stream now renegotiates to each frame's size, offers the compositor's pixel order beside

@@ -15,7 +15,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use lamco_frame_orientation::FrameTransform;
@@ -38,6 +38,12 @@ const DAMAGE_REGIONS_MAX: usize = 64;
 
 /// The largest cursor image a buffer's cursor meta is offered room for.
 const CURSOR_SIDE_MAX: usize = 384;
+
+/// How often a frame that had to wait for a buffer is sent again. `PipeWire` 1.4
+/// can lose what's queued right after a consumer gives its buffers back. The
+/// repeats get most of those through; one that's still lost is made up by the
+/// next change on screen.
+const REPEATS_AFTER_A_WAIT: u8 = 8;
 
 /// Configuration for creating a PipeWire video stream.
 #[derive(Debug, Clone)]
@@ -220,6 +226,12 @@ pub struct PipeWireVideoStream {
     restarted: Rc<Cell<bool>>,
     /// The highest frame rate offered.
     framerate: u32,
+    /// When a graph cycle was last asked for.
+    last_cycle: Instant,
+    /// The newest frame found no buffer free.
+    waited: bool,
+    /// Times the newest frame is still to be sent again.
+    repeats: u8,
     /// The time between frames the consumer negotiated, in nanoseconds.
     frame_interval: Arc<AtomicU64>,
     /// The underlying PipeWire stream.
@@ -314,6 +326,12 @@ impl PipeWireVideoStream {
         // run main loop iterations and call refresh_node_id() to get the real ID.
         let node_id = stream.node_id();
 
+        // A driving stream says when its graph runs. Queueing a buffer used to
+        // do it unasked, and stops doing so after the first explicit request, so
+        // every cycle is asked for, from the start on. `PipeWire` before 1.0
+        // refuses a stream that isn't running yet, which changes nothing.
+        let _ = stream.trigger_process();
+
         Ok(Self {
             _listener: listener,
             resend_cursor,
@@ -330,6 +348,9 @@ impl PipeWireVideoStream {
             streaming,
             restarted,
             framerate: config.framerate,
+            last_cycle: Instant::now(),
+            waited: false,
+            repeats: 0,
             frame_interval,
             stream,
             node_id,
@@ -716,6 +737,12 @@ impl PipeWireVideoStream {
         if self.streaming.get() && self.restarted.replace(false) && self.newest.is_some() {
             self.pending = true;
         }
+        let spacing = Duration::from_nanos(self.frame_interval.load(Ordering::Relaxed));
+        if !self.pending && self.repeats > 0 && self.last_cycle.elapsed() >= spacing {
+            self.repeats -= 1;
+            self.pending = true;
+            self.unsent_damage = Damage::Whole;
+        }
         if !self.pending {
             return Ok(());
         }
@@ -726,8 +753,31 @@ impl PipeWireVideoStream {
         self.newest = Some(frame);
         if sent? {
             self.pending = false;
+            if std::mem::take(&mut self.waited) {
+                self.repeats = REPEATS_AFTER_A_WAIT;
+            }
+        } else if self.streaming.get() {
+            if self.repeats == 0 {
+                self.waited = true;
+            }
+            // Only a cycle brings returned buffers back, and nothing queued
+            // asks for one: A consumer that held every buffer would otherwise
+            // never get another frame.
+            let spacing = Duration::from_nanos(self.frame_interval.load(Ordering::Relaxed));
+            if self.last_cycle.elapsed() >= spacing {
+                self.run_cycle();
+            }
         }
         Ok(())
+    }
+
+    /// Ask for a graph cycle, which carries queued buffers to the consumer and
+    /// returned ones back.
+    fn run_cycle(&mut self) {
+        if let Err(e) = self.stream.trigger_process() {
+            tracing::debug!(node_id = self.node_id, error = %e, "No graph cycle");
+        }
+        self.last_cycle = Instant::now();
     }
 
     /// Offer the format again with another layout.
@@ -814,6 +864,7 @@ impl PipeWireVideoStream {
         unsafe {
             self.stream.queue_raw_buffer(pw_buffer);
         }
+        self.run_cycle();
         let image_sent = filled?;
         if !cursor_only {
             self.unsent_damage = Damage::nothing();

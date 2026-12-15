@@ -350,6 +350,224 @@ fn picture_format() -> Vec<u8> {
 /// A rotated or resized output gives frames of another shape than the stream
 /// started with, and some compositors give red first. The frame is queued once,
 /// before any consumer, as on a screen that then stays still.
+/// What a test tells its consumer to do.
+#[derive(Debug, Clone, Copy)]
+enum Ask {
+    Pause,
+    Resume,
+    /// Keep every buffer that comes instead of giving it back.
+    Hold,
+    /// Give back the kept buffers, and keep no more.
+    Release,
+}
+
+/// Connects to `node_id`, sends the first byte of every buffer's picture, and
+/// does what `asked` says until the channel closes.
+fn consume_marks(node_id: u32, marks: mpsc::Sender<u8>, asked: &mpsc::Receiver<Ask>) {
+    let mainloop = pipewire::main_loop::MainLoopBox::new(None).expect("main loop");
+    let context = pipewire::context::ContextBox::new(mainloop.loop_(), None).expect("context");
+    let core = context.connect(None).expect("a running PipeWire daemon");
+    let stream = StreamBox::new(
+        &core,
+        "marks-test",
+        properties! {
+            "media.type" => "Video",
+            "media.category" => "Capture",
+            "media.role" => "Screen",
+        },
+    )
+    .expect("consumer stream");
+    let holding = std::rc::Rc::new(std::cell::Cell::new(false));
+    let kept = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let _listener = stream
+        .add_local_listener_with_user_data((marks, holding.clone(), kept.clone()))
+        .process(|stream, (marks, holding, kept)| {
+            if holding.get() {
+                // SAFETY: the buffer is this stream's until it's queued back,
+                // which `Release` does.
+                #[expect(unsafe_code, reason = "a buffer is kept past its callback")]
+                let buffer = unsafe { stream.dequeue_raw_buffer() };
+                if !buffer.is_null() {
+                    kept.borrow_mut().push(buffer);
+                }
+                return;
+            }
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let Some(data) = buffer.datas_mut().first_mut() else {
+                return;
+            };
+            if data.chunk().size() > 0
+                && let Some(&mark) = data.data().and_then(|bytes| bytes.first())
+            {
+                let _ = marks.send(mark);
+            }
+        })
+        .register()
+        .expect("listener");
+    let format = picture_format();
+    stream
+        .connect(
+            Direction::Input,
+            Some(node_id),
+            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
+            &mut [Pod::from_bytes(&format).expect("format pod")],
+        )
+        .expect("connect to the portal's stream");
+    loop {
+        match asked.try_recv() {
+            Ok(Ask::Pause) => stream.set_active(false).expect("pause"),
+            Ok(Ask::Resume) => stream.set_active(true).expect("resume"),
+            Ok(Ask::Hold) => holding.set(true),
+            Ok(Ask::Release) => {
+                holding.set(false);
+                for buffer in kept.borrow_mut().drain(..) {
+                    // SAFETY: dequeued from this stream and not queued since.
+                    #[expect(unsafe_code, reason = "giving a kept buffer back")]
+                    unsafe {
+                        stream.queue_raw_buffer(buffer);
+                    }
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => break,
+        }
+        mainloop
+            .loop_()
+            .iterate(Timeout::Finite(Duration::from_millis(10)));
+    }
+}
+
+/// A portal stream, a consumer on it, and a way to send it marked frames.
+struct Marked {
+    manager: PipeWireManager,
+    node_id: u32,
+    marks: mpsc::Receiver<u8>,
+    ask: mpsc::Sender<Ask>,
+    consumer: thread::JoinHandle<()>,
+}
+
+impl Marked {
+    async fn start() -> Self {
+        let manager = PipeWireManager::start().expect("PipeWire manager");
+        let node_id = manager
+            .create_stream(StreamConfig {
+                source_id: 3,
+                width: WIDTH,
+                height: HEIGHT,
+                framerate: 30,
+                cursor_metadata: false,
+            })
+            .await
+            .expect("portal stream")
+            .node_id;
+        let (mark_tx, marks) = mpsc::channel();
+        let (ask, asked) = mpsc::channel();
+        let consumer = thread::spawn(move || consume_marks(node_id, mark_tx, &asked));
+        Self {
+            manager,
+            node_id,
+            marks,
+            ask,
+            consumer,
+        }
+    }
+
+    fn send(&self, mark: u8) {
+        let mut frame = RawFrame::default();
+        frame.node_id = self.node_id;
+        frame.width = WIDTH;
+        frame.height = HEIGHT;
+        frame.stride = WIDTH * 4;
+        frame.format_raw = XRGB8888;
+        frame.data = vec![mark; (WIDTH * HEIGHT * 4) as usize];
+        self.manager.queue_frame(frame);
+    }
+
+    /// Send frames marked `mark` until one of them arrives.
+    fn gets(&self, mark: u8) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            self.send(mark);
+            thread::sleep(Duration::from_millis(30));
+            if self.marks.try_iter().any(|got| got == mark) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn ask(&self, ask: Ask) {
+        self.ask.send(ask).expect("consumer");
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    fn end(self) {
+        drop(self.ask);
+        self.consumer.join().expect("consumer thread");
+    }
+}
+
+fn before_pipewire_1_6() -> bool {
+    // SAFETY: returns the library's version, a static string.
+    #[expect(unsafe_code, reason = "reading the library's version")]
+    let version = unsafe { std::ffi::CStr::from_ptr(pipewire::sys::pw_get_library_version()) };
+    let mut parts = version.to_str().unwrap_or_default().split('.');
+    let mut number = || parts.next().and_then(|part| part.parse::<u32>().ok());
+    (number(), number()) < (Some(1), Some(6))
+}
+
+#[tokio::test]
+#[ignore = "needs a running PipeWire daemon"]
+async fn frames_keep_coming_after_a_consumer_pauses_and_resumes() {
+    let stream = Marked::start().await;
+    assert!(stream.gets(1), "before the pause");
+    for mark in 2..5 {
+        stream.ask(Ask::Pause);
+        // Frames go on coming while paused, as from a screen that changes.
+        for _ in 0..12 {
+            stream.send(mark);
+            thread::sleep(Duration::from_millis(30));
+        }
+        stream.ask(Ask::Resume);
+        assert!(stream.gets(mark + 10), "after pause {}", mark - 1);
+    }
+    stream.end();
+}
+
+#[tokio::test]
+#[ignore = "needs a running PipeWire daemon"]
+async fn the_newest_frame_arrives_after_a_consumer_ran_it_out_of_buffers() {
+    let stream = Marked::start().await;
+    assert!(stream.gets(1), "before the shortage");
+    for round in 0..3 {
+        stream.ask(Ask::Hold);
+        for _ in 0..16 {
+            stream.send(20 + round);
+            thread::sleep(Duration::from_millis(30));
+        }
+        // The last picture before the screen goes still.
+        stream.send(30 + round);
+        thread::sleep(Duration::from_millis(100));
+        let _ = stream.marks.try_iter().count();
+        stream.ask(Ask::Release);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut got = Vec::new();
+        while !got.contains(&(30 + round)) && Instant::now() < deadline {
+            got.extend(stream.marks.recv_timeout(Duration::from_millis(50)));
+        }
+        // Before 1.6, PipeWire can lose even a repeated frame there; the stream
+        // must still go on.
+        if !got.contains(&(30 + round)) && before_pipewire_1_6() {
+            assert!(stream.gets(40 + round), "stalled after round {round}");
+        } else {
+            assert!(got.contains(&(30 + round)), "round {round}: got {got:?}");
+        }
+    }
+    stream.end();
+}
+
 #[tokio::test]
 #[ignore = "needs a running PipeWire daemon"]
 async fn a_frame_of_another_shape_reaches_a_consumer_as_it_is() {

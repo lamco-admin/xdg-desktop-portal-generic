@@ -92,7 +92,7 @@ wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-scanner = "0.31"
 
 # PipeWire (screen capture)
-pipewire = "0.10"
+pipewire = { version = "0.10", features = ["v0_3_34"] }
 libspa = "0.10"
 
 # Error handling
