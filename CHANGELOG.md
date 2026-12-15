@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [4.0.0] - 2026-12-15
 
 ### Added
 
@@ -137,6 +137,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `XDP_GENERIC_CONSENT=off` to restore the old behavior knowingly.
 - With no source picker, the dialog offers every output, the first
   preselected; `XDP_GENERIC_AUTO_SELECT=none` still cancels instead.
+- A program that links the crate, such as lamco-rdp-server, needs source changes:
+  `PipeWireManager::queue_buffer` is replaced by `queue_frame`, which takes a
+  `RawFrame`; `RawFrame::data` is a `FrameData`; and `RawFrame`,
+  `PortalHealthEvent::FrameCaptured` and `StreamConfig` have new fields (see
+  Changed above). People who run the portal as a service aren't affected by those.
 
 ## [3.1.1] - 2026-12-13
 
