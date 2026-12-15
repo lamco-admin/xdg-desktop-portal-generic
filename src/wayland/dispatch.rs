@@ -32,6 +32,10 @@ use wayland_protocols::{
         },
     },
     wp::{
+        linux_dmabuf::zv1::client::{
+            zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+            zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+        },
         pointer_constraints::zv1::client::{
             zwp_locked_pointer_v1::{self, ZwpLockedPointerV1},
             zwp_pointer_constraints_v1::ZwpPointerConstraintsV1,
@@ -744,6 +748,34 @@ impl Dispatch<WlShm, ()> for WaylandState {
     }
 }
 
+impl Dispatch<ZwpLinuxDmabufV1, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpLinuxDmabufV1,
+        _event: <ZwpLinuxDmabufV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // The formats a capture session takes are in its own events.
+    }
+}
+
+impl Dispatch<ZwpLinuxBufferParamsV1, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpLinuxBufferParamsV1,
+        event: <ZwpLinuxBufferParamsV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // Buffers are made with `create_immed`, which has no reply: A failure
+        // is a protocol error.
+        tracing::trace!(?event, "dma-buf buffer params event");
+    }
+}
+
 impl Dispatch<WlShmPool, ()> for WaylandState {
     fn event(
         _state: &mut Self,
@@ -951,17 +983,13 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, u32> for WaylandState {
                     .ext_capture
                     .on_session_shm_format(node_id, format.into());
             }
-            ext_image_copy_capture_session_v1::Event::DmabufDevice { .. } => {
-                tracing::trace!(
-                    node_id,
-                    "ext capture session dmabuf device (ignored, using SHM)"
-                );
+            ext_image_copy_capture_session_v1::Event::DmabufDevice { device } => {
+                state.ext_capture.on_session_dmabuf_device(node_id, &device);
             }
-            ext_image_copy_capture_session_v1::Event::DmabufFormat { .. } => {
-                tracing::trace!(
-                    node_id,
-                    "ext capture session dmabuf format (ignored, using SHM)"
-                );
+            ext_image_copy_capture_session_v1::Event::DmabufFormat { format, modifiers } => {
+                state
+                    .ext_capture
+                    .on_session_dmabuf_format(node_id, format, &modifiers);
             }
             ext_image_copy_capture_session_v1::Event::Done => {
                 state.ext_capture.on_session_done(node_id, qh);

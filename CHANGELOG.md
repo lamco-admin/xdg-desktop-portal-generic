@@ -24,6 +24,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   consumer takes and a bounding box beyond that. The damage was collected and dropped before. A
   frame that finds no free buffer passes its damage to the next one.
 
+- **`PipeWire` consumers are offered DMA-BUF buffers** on `ext-image-copy-capture-v1`, beside
+  shared memory. The compositor says which formats and modifiers it writes (`dmabuf_device`,
+  `dmabuf_format`); the stream offers those, a consumer narrows the modifiers to what it can
+  import, and the stream fixes one by allocating a test buffer through libgbm on the compositor's
+  render device, so the driver picks its best, tiled or compressed ones included. The compositor
+  then writes into the stream's own buffers, as it does with shared memory. Measured on an Intel
+  B60 with a 1080p video playing, per 500 frames: The compositor used 110 ms of CPU against
+  500 ms with shared memory and the portal 60 ms against 1270 ms, and a GPU consumer
+  (GStreamer's `glupload`) got the same picture as through shared memory. libgbm is loaded when
+  needed: Without it, or if allocating fails, or if a run of frames has to be copied, the stream
+  offers shared memory alone. `XDG_DESKTOP_PORTAL_GENERIC_DMABUF=0` turns it off. Not offered to
+  the direct channel, where reading a DMA-BUF costs more than the copy it saves, to screenshots,
+  or on `wlr-screencopy`. There's no explicit sync yet.
+
 ### Changed
 
 - **The direct channel's frames are the compositor's own memory.** Capture lends its consumer up

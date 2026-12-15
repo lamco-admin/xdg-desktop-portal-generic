@@ -56,6 +56,7 @@ use wayland_protocols::{
         image_copy_capture::v1::client::ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1,
     },
     wp::{
+        linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
         pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1,
         relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
         text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3,
@@ -474,6 +475,20 @@ impl WaylandConnection {
             }
             Err(e) => {
                 tracing::debug!("wl_shm not available: {}", e);
+            }
+        }
+
+        // === DMA-BUF (buffers a GPU compositor writes without a copy) ===
+        match globals.bind::<ZwpLinuxDmabufV1, _, _>(qh, 2..=4, ()) {
+            Ok(dmabuf) => {
+                tracing::debug!(
+                    version = wayland_client::Proxy::version(&dmabuf),
+                    "Bound zwp_linux_dmabuf_v1"
+                );
+                state.ext_capture.linux_dmabuf = Some(dmabuf);
+            }
+            Err(e) => {
+                tracing::debug!("zwp_linux_dmabuf_v1 not available: {}", e);
             }
         }
 

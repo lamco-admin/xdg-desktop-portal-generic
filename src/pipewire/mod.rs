@@ -19,6 +19,7 @@
 
 mod buffers;
 mod damage;
+mod dmabuf;
 mod links;
 mod signals;
 pub mod stream;
@@ -45,8 +46,9 @@ use self::{
     signals::{StreamSignals, Waker},
 };
 pub(crate) use self::{
-    buffers::{Lend, Mapping},
+    buffers::{Lend, Mapping, Memory},
     damage::Damage,
+    dmabuf::DmabufOffer,
 };
 use crate::{
     error::PortalError,
@@ -325,6 +327,43 @@ impl PipeWireManager {
             id,
             frame: Box::new(frame),
         });
+    }
+
+    /// Say what the compositor takes as DMA-BUFs for stream `node_id`'s
+    /// pictures, or `None` for nothing: The stream offers them to its consumer
+    /// beside shared memory.
+    pub(crate) fn offer_dmabuf(&self, node_id: u32, offer: Option<DmabufOffer>) {
+        if let Some(signals) = self
+            .signals
+            .lock()
+            .ok()
+            .and_then(|s| s.get(&node_id).cloned())
+        {
+            signals.set_dmabuf_offer(offer);
+        }
+    }
+
+    /// Wait until stream `node_id` offers its consumer what DMA-BUFs the
+    /// compositor takes, for at most `timeout`. A consumer that reads the
+    /// node's formats before then sees shared memory only. Returns whether it
+    /// came to that.
+    pub(crate) fn wait_for_dmabuf_offer(&self, node_id: u32, timeout: Duration) -> bool {
+        let Some(signals) = self
+            .signals
+            .lock()
+            .ok()
+            .and_then(|s| s.get(&node_id).cloned())
+        else {
+            return false;
+        };
+        let start = std::time::Instant::now();
+        while !signals.dmabuf_settled() {
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
     }
 
     /// Hand back a lent buffer that nothing was captured into.

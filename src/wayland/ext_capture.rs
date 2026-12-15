@@ -39,23 +39,26 @@ use wayland_client::{
         wl_shm::{self, WlShm},
     },
 };
-use wayland_protocols::ext::{
-    image_capture_source::v1::client::{
-        ext_image_capture_source_v1::ExtImageCaptureSourceV1,
-        ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
+use wayland_protocols::{
+    ext::{
+        image_capture_source::v1::client::{
+            ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+            ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
+        },
+        image_copy_capture::v1::client::{
+            ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1,
+            ext_image_copy_capture_manager_v1::{self, ExtImageCopyCaptureManagerV1},
+            ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
+        },
     },
-    image_copy_capture::v1::client::{
-        ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1,
-        ext_image_copy_capture_manager_v1::{self, ExtImageCopyCaptureManagerV1},
-        ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
-    },
+    wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
 
 use super::{
     cursor::{CursorCapture, CursorImageKey, CursorSessionKey, FrameCursor},
     dispatch::WaylandState,
     frame_data::{DirectPool, FrameData},
-    lent::LentBuffers,
+    lent::{Importers, LentBuffers},
     pacing::{self, Schedule},
     screencopy::{BufferFormatInfo, ShmFrameBuffer, content_age},
 };
@@ -82,11 +85,22 @@ pub struct BufferConstraints {
     pub height: u32,
     /// Supported SHM formats (from `shm_format` events).
     pub shm_formats: Vec<u32>,
+    /// What the compositor takes as DMA-BUFs (from `dmabuf_device` and
+    /// `dmabuf_format` events).
+    pub(crate) dmabuf: crate::dmabuf::DmabufConstraints,
     /// Whether constraints are complete (received `done`).
     pub done: bool,
 }
 
 impl BufferConstraints {
+    /// A constraint arriving after `done` starts a new round: The compositor
+    /// sends the whole set again, so what was there goes.
+    fn begin_round(&mut self) {
+        if self.done {
+            *self = Self::default();
+        }
+    }
+
     /// Pick the best SHM format from the offered formats.
     ///
     /// Prefers ARGB8888, then XRGB8888, then the first offered format.
@@ -224,27 +238,36 @@ pub struct ActiveExtCapture {
 impl ActiveExtCapture {
     /// Create a frame for the session, attach a buffer and ask for the
     /// capture: Into the stream buffer lent, or into memory of our own.
+    ///
+    /// Returns the lent buffer's id when the compositor couldn't be given it,
+    /// to be handed back.
     fn send_frame_request(
         &mut self,
         node_id: u32,
         lend: Lend,
-        shm: Option<&WlShm>,
+        importers: Importers<'_>,
         qh: &QueueHandle<WaylandState>,
-    ) {
+    ) -> Option<u64> {
         let frame = self.session.create_frame(qh, node_id);
+        let mut unused = None;
         if let Some(buf) = &mut self.shm_buffer {
-            if let (
+            let lent = match lend {
                 Lend::Buffer {
                     id,
                     generation,
                     memory,
-                },
-                Some(shm),
-            ) = (lend, shm)
-            {
-                let (buffer, declare) =
-                    self.lent
-                        .borrow(shm, qh, id, generation, &memory, &buf.format);
+                } => {
+                    let borrowed =
+                        self.lent
+                            .borrow(importers, qh, id, generation, &memory, &buf.format);
+                    if borrowed.is_none() {
+                        unused = Some(id);
+                    }
+                    borrowed.map(|borrowed| (id, borrowed))
+                }
+                _ => None,
+            };
+            if let Some((id, (buffer, declare))) = lent {
                 frame.attach_buffer(&buffer);
                 tracing::trace!(
                     node_id,
@@ -267,6 +290,7 @@ impl ActiveExtCapture {
             tracing::trace!(node_id, "Sent ext frame capture request");
         }
         self.pending_frame = Some(frame);
+        unused
     }
 
     /// Whether only pacing holds this capture's next frame back. A session
@@ -314,6 +338,9 @@ pub struct ExtCaptureState {
     pub frame_tx: Option<std::sync::mpsc::Sender<super::screencopy::RawFrame>>,
     /// Reference to the wl_shm global for buffer allocation.
     pub shm: Option<WlShm>,
+    /// The `zwp_linux_dmabuf_v1` global, which turns a dma-buf into a
+    /// `wl_buffer`.
+    pub linux_dmabuf: Option<ZwpLinuxDmabufV1>,
     /// Handshake timeout for constraint events (0 = no timeout).
     pub handshake_timeout: Duration,
     /// Total frames delivered (for periodic logging and health).
@@ -809,6 +836,7 @@ impl ExtCaptureState {
     pub fn on_session_buffer_size(&mut self, node_id: u32, width: u32, height: u32) {
         if let Some(capture) = self.captures.get_mut(&node_id) {
             tracing::debug!(node_id, width, height, "ext capture session buffer_size");
+            capture.constraints.begin_round();
             capture.constraints.width = width;
             capture.constraints.height = height;
         }
@@ -818,7 +846,37 @@ impl ExtCaptureState {
     pub fn on_session_shm_format(&mut self, node_id: u32, format: u32) {
         if let Some(capture) = self.captures.get_mut(&node_id) {
             tracing::debug!(node_id, format, "ext capture session shm_format");
+            capture.constraints.begin_round();
             capture.constraints.shm_formats.push(format);
+        }
+    }
+
+    /// Handle the `dmabuf_device` event from a session: The device the
+    /// compositor wants DMA-BUFs allocated on.
+    pub fn on_session_dmabuf_device(&mut self, node_id: u32, device: &[u8]) {
+        if let Some(capture) = self.captures.get_mut(&node_id) {
+            capture.constraints.begin_round();
+            capture.constraints.dmabuf.set_device(device);
+            tracing::debug!(
+                node_id,
+                device = ?capture.constraints.dmabuf.device,
+                "ext capture session dmabuf_device"
+            );
+        }
+    }
+
+    /// Handle a `dmabuf_format` event from a session: A DRM format and the
+    /// modifiers the compositor takes for it.
+    pub fn on_session_dmabuf_format(&mut self, node_id: u32, format: u32, modifiers: &[u8]) {
+        if let Some(capture) = self.captures.get_mut(&node_id) {
+            capture.constraints.begin_round();
+            capture.constraints.dmabuf.add_format(format, modifiers);
+            tracing::debug!(
+                node_id,
+                format = format!("{format:#010x}"),
+                modifiers = modifiers.len() / 8,
+                "ext capture session dmabuf_format"
+            );
         }
     }
 
@@ -834,12 +892,46 @@ impl ExtCaptureState {
                 width = capture.constraints.width,
                 height = capture.constraints.height,
                 formats = ?capture.constraints.shm_formats,
+                dmabuf_formats = capture.constraints.dmabuf.formats.len(),
                 "ext capture session constraints done"
             );
         }
+        self.offer_dmabuf(node_id);
 
         // Allocate buffer and request first frame
         self.allocate_and_capture(node_id, qh);
+    }
+
+    /// Tell the stream what the session takes as DMA-BUFs, or that it takes
+    /// none, so its consumer can be offered them beside shared memory.
+    fn offer_dmabuf(&self, node_id: u32) {
+        let Some(pipewire) = &self.pipewire else {
+            return;
+        };
+        pipewire.offer_dmabuf(node_id, self.dmabuf_offer(node_id));
+    }
+
+    /// What the session takes as DMA-BUFs, when a stream's consumer can be
+    /// given them: Not for screenshots or for the direct channel, which read
+    /// the pixels themselves, where a dma-buf costs more than it saves.
+    fn dmabuf_offer(&self, node_id: u32) -> Option<crate::pipewire::DmabufOffer> {
+        if self.linux_dmabuf.is_none() || self.frame_tx.is_some() || !crate::dmabuf::enabled() {
+            return None;
+        }
+        let capture = self.captures.get(&node_id)?;
+        if capture.screenshot_reply.is_some() {
+            return None;
+        }
+        let constraints = &capture.constraints;
+        let device = constraints.dmabuf.device?;
+        (!constraints.dmabuf.is_empty() && constraints.width > 0 && constraints.height > 0).then(
+            || crate::pipewire::DmabufOffer {
+                width: constraints.width,
+                height: constraints.height,
+                device,
+                formats: constraints.dmabuf.formats.clone(),
+            },
+        )
     }
 
     /// Handle the `stopped` event from a session.
@@ -1363,7 +1455,7 @@ impl ExtCaptureState {
     fn request_frame(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
         let interval = self.frame_interval(node_id);
         let lend = self.lend(node_id);
-        let shm = self.shm.clone();
+        let (shm, dmabuf) = (self.shm.clone(), self.linux_dmabuf.clone());
         let Some(capture) = self.captures.get_mut(&node_id) else {
             return;
         };
@@ -1371,8 +1463,15 @@ impl ExtCaptureState {
         if capture.awaiting_buffer {
             return;
         }
-        capture.send_frame_request(node_id, lend, shm.as_ref(), qh);
+        let importers = Importers {
+            shm: shm.as_ref(),
+            dmabuf: dmabuf.as_ref(),
+        };
+        let unused = capture.send_frame_request(node_id, lend, importers, qh);
         capture.schedule.issued(Instant::now(), interval);
+        if let (Some(id), Some(pipewire)) = (unused, &self.pipewire) {
+            pipewire.give_back(node_id, id);
+        }
     }
 
     /// Where the next frame goes: A buffer its consumer reads, of the direct
@@ -1580,6 +1679,7 @@ mod tests {
                 wl_shm::Format::Xrgb8888 as u32,
                 wl_shm::Format::Argb8888 as u32,
             ],
+            dmabuf: crate::dmabuf::DmabufConstraints::default(),
             done: true,
         };
         let f = c.pick_format().unwrap();
@@ -1595,6 +1695,7 @@ mod tests {
             width: 1920,
             height: 1080,
             shm_formats: vec![wl_shm::Format::Xrgb8888 as u32],
+            dmabuf: crate::dmabuf::DmabufConstraints::default(),
             done: true,
         };
         let f = c.pick_format().unwrap();
@@ -1607,6 +1708,7 @@ mod tests {
             width: 800,
             height: 600,
             shm_formats: vec![wl_shm::Format::Abgr8888 as u32],
+            dmabuf: crate::dmabuf::DmabufConstraints::default(),
             done: true,
         };
         let f = c.pick_format().unwrap();
@@ -1620,6 +1722,7 @@ mod tests {
             width: 0,
             height: 1080,
             shm_formats: vec![wl_shm::Format::Argb8888 as u32],
+            dmabuf: crate::dmabuf::DmabufConstraints::default(),
             done: true,
         };
         assert!(c.pick_format().is_none());

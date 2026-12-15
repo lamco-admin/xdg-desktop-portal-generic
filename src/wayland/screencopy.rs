@@ -878,6 +878,7 @@ impl ScreencopyState {
         }
         let lend = self.lend(node_id);
         let shm = self.shm.clone();
+        let pipewire = self.pipewire.clone();
         let Some(capture) = self.captures.get_mut(&node_id) else {
             return;
         };
@@ -897,15 +898,23 @@ impl ScreencopyState {
                 },
                 Some(shm),
             ) => {
-                capture.borrowed = Some(id);
                 // wlr-screencopy copies the whole frame, so what the buffer
                 // lacks needn't be said.
-                Some(
+                let importers = super::lent::Importers {
+                    shm: Some(&shm),
+                    dmabuf: None,
+                };
+                let borrowed =
                     capture
                         .lent
-                        .borrow(&shm, qh, id, generation, &memory, &buf.format)
-                        .0,
-                )
+                        .borrow(importers, qh, id, generation, &memory, &buf.format);
+                if borrowed.is_some() {
+                    capture.borrowed = Some(id);
+                } else if let Some(pipewire) = &pipewire {
+                    // A dma-buf: Only ext-image-copy-capture takes those.
+                    pipewire.give_back(node_id, id);
+                }
+                borrowed.map(|(buffer, _)| buffer)
             }
             _ => None,
         };

@@ -72,6 +72,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod dbus;
+pub(crate) mod dmabuf;
 pub mod error;
 pub mod health;
 pub mod pipewire;

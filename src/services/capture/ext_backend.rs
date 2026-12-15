@@ -199,6 +199,16 @@ impl CaptureBackend for ExtCaptureBackend {
                 );
             }
 
+            // The stream's consumer reads its formats when it connects, which
+            // can be as soon as this returns: Wait for the DMA-BUFs the
+            // compositor takes to be on offer, unless it's slow to say.
+            if !self
+                .pipewire
+                .wait_for_dmabuf_offer(node_id, std::time::Duration::from_secs(2))
+            {
+                tracing::debug!(node_id, "No DMA-BUF offer before the stream was handed out");
+            }
+
             if created_transient {
                 self.transient_outputs.insert(node_id, output_global_name);
             }

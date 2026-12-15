@@ -14,7 +14,7 @@ use std::{
 
 use nix::sys::memfd::{MFdFlags, memfd_create};
 
-use crate::error::PortalError;
+use crate::{dmabuf::DmaBuffer, error::PortalError};
 
 /// The memory of one buffer, mapped here for frames that are copied into it.
 #[derive(Debug)]
@@ -101,6 +101,14 @@ pub(super) struct BufferLayout {
     pub(super) format: u32,
 }
 
+/// The memory of a stream buffer: Shared memory the consumer maps, or a
+/// dma-buf it imports.
+#[derive(Debug, Clone)]
+pub(crate) enum Memory {
+    Shared(Arc<Mapping>),
+    Dma(Arc<DmaBuffer>),
+}
+
 /// What capture is to fill its next frame into.
 #[derive(Debug)]
 pub(crate) enum Lend {
@@ -109,7 +117,7 @@ pub(crate) enum Lend {
         id: u64,
         /// Changes when the stream's buffers are replaced.
         generation: u64,
-        memory: Arc<Mapping>,
+        memory: Memory,
     },
     /// The consumer holds every buffer; capture again once one comes back.
     Wait,
@@ -122,8 +130,10 @@ pub(crate) enum Lend {
 #[derive(Debug, Default)]
 pub(super) struct BufferPool {
     layout: Option<BufferLayout>,
+    /// The negotiated buffers are dma-bufs.
+    dma: bool,
     generation: u64,
-    memory: HashMap<u64, Arc<Mapping>>,
+    memory: HashMap<u64, Memory>,
     /// Dequeued and not lent.
     free: VecDeque<u64>,
     /// Capture waits for one to come free.
@@ -131,19 +141,25 @@ pub(super) struct BufferPool {
 }
 
 impl BufferPool {
-    /// The consumer negotiated `layout`, or no format: The buffers to come are
-    /// new ones.
-    pub(super) fn negotiated(&mut self, layout: Option<BufferLayout>) {
+    /// The consumer negotiated `layout`, with dma-bufs or shared memory, or no
+    /// format: The buffers to come are new ones.
+    pub(super) fn negotiated(&mut self, layout: Option<BufferLayout>, dma: bool) {
         self.layout = layout;
+        self.dma = dma;
         self.generation += 1;
         self.free.clear();
+    }
+
+    /// Whether the negotiated buffers are dma-bufs.
+    pub(super) fn is_dma(&self) -> bool {
+        self.dma
     }
 
     pub(super) fn generation(&self) -> u64 {
         self.generation
     }
 
-    pub(super) fn add(&mut self, id: u64, memory: Arc<Mapping>) {
+    pub(super) fn add(&mut self, id: u64, memory: Memory) {
         self.memory.insert(id, memory);
     }
 
@@ -180,7 +196,16 @@ impl BufferPool {
     /// Lend capture a buffer for a frame of `frame`'s layout with rows of
     /// `stride` bytes.
     pub(super) fn lend(&mut self, frame: BufferLayout, stride: u32) -> Lend {
-        if self.layout != Some(frame) || frame.width.checked_mul(4) != Some(stride) {
+        let fits = match self.layout {
+            // A dma-buf has the stride its driver gave it, and the compositor's
+            // formats are the ones it was made from: Only the size must match.
+            Some(layout) if self.dma => {
+                (layout.width, layout.height) == (frame.width, frame.height)
+            }
+            Some(layout) => layout == frame && frame.width.checked_mul(4) == Some(stride),
+            None => false,
+        };
+        if !fits {
             return Lend::Copy;
         }
         while let Some(id) = self.take() {
@@ -188,7 +213,7 @@ impl BufferPool {
                 return Lend::Buffer {
                     id,
                     generation: self.generation,
-                    memory: Arc::clone(memory),
+                    memory: memory.clone(),
                 };
             }
         }
@@ -209,9 +234,12 @@ mod tests {
 
     fn pool_with(ids: &[u64]) -> BufferPool {
         let mut pool = BufferPool::default();
-        pool.negotiated(Some(LAYOUT));
+        pool.negotiated(Some(LAYOUT), false);
         for &id in ids {
-            pool.add(id, Arc::new(Mapping::new(32).expect("mapping")));
+            pool.add(
+                id,
+                Memory::Shared(Arc::new(Mapping::new(32).expect("mapping"))),
+            );
             pool.free(id);
         }
         pool
@@ -245,7 +273,7 @@ mod tests {
         };
         assert!(matches!(pool.lend(other, 16), Lend::Copy));
         assert!(matches!(pool.lend(LAYOUT, 32), Lend::Copy));
-        pool.negotiated(None);
+        pool.negotiated(None, false);
         assert!(matches!(pool.lend(LAYOUT, 16), Lend::Copy));
     }
 
@@ -256,7 +284,7 @@ mod tests {
         assert!(!pool.free(1));
         assert_eq!(lent(&pool.lend(LAYOUT, 16)), 2);
         let before = pool.generation();
-        pool.negotiated(Some(LAYOUT));
+        pool.negotiated(Some(LAYOUT), false);
         assert!(pool.generation() > before);
         assert!(matches!(pool.lend(LAYOUT, 16), Lend::Wait));
     }

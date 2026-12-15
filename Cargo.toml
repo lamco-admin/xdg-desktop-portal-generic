@@ -115,6 +115,8 @@ png = "0.18"
 
 # System
 nix = { version = ">=0.31, <0.33", features = ["socket", "poll", "fs", "mman", "time"] }
+# Loads libgbm when a compositor offers DMA-BUFs, so the portal needs no GPU library to run.
+libloading = "0.9"
 libc = "0.2"
 
 # Optional: kernel-level input injection via /dev/uinput

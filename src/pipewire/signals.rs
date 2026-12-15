@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-use super::buffers::BufferPool;
+use super::{buffers::BufferPool, dmabuf::DmabufOffer};
 
 /// Wakes the thread that captures, which otherwise sleeps on its compositor's
 /// socket.
@@ -46,6 +46,12 @@ pub(super) struct StreamSignals {
     /// stream streaming.
     untaken: AtomicBool,
     pool: Mutex<BufferPool>,
+    /// What the compositor takes as DMA-BUFs, and which offer that is.
+    dmabuf: Mutex<(u64, Option<Arc<DmabufOffer>>)>,
+    /// The compositor has said what it takes, which may be nothing.
+    dmabuf_decided: AtomicBool,
+    /// The version of the offer the stream has offered its consumer.
+    dmabuf_applied: AtomicU64,
     waker: OnceLock<Arc<Waker>>,
 }
 
@@ -63,6 +69,46 @@ impl StreamSignals {
         self.pool
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What the compositor takes as DMA-BUFs changed, to `offer` or to nothing.
+    pub(super) fn set_dmabuf_offer(&self, offer: Option<DmabufOffer>) {
+        let mut state = self
+            .dmabuf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.1.as_deref() != offer.as_ref() {
+            state.0 += 1;
+            state.1 = offer.map(Arc::new);
+        }
+        self.dmabuf_decided.store(true, Ordering::Release);
+    }
+
+    /// The stream offered its consumer what version `version` of the offer says.
+    pub(super) fn dmabuf_applied(&self, version: u64) {
+        self.dmabuf_applied.store(version, Ordering::Release);
+    }
+
+    /// Whether the compositor has said what DMA-BUFs it takes and the stream
+    /// offers them: A consumer that reads the node's formats before that
+    /// wouldn't see them.
+    pub(super) fn dmabuf_settled(&self) -> bool {
+        let version = self
+            .dmabuf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+        self.dmabuf_decided.load(Ordering::Acquire)
+            && self.dmabuf_applied.load(Ordering::Acquire) == version
+    }
+
+    /// The compositor's current offer and its version, which changes with it.
+    pub(super) fn dmabuf_offer(&self) -> (u64, Option<Arc<DmabufOffer>>) {
+        let state = self
+            .dmabuf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.0, state.1.clone())
     }
 
     /// Wake capture, which waits for a buffer.

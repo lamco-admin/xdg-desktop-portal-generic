@@ -26,8 +26,9 @@ use pipewire::{
 };
 
 use super::{
-    buffers::{BufferLayout, Mapping},
+    buffers::{BufferLayout, Mapping, Memory},
     damage::Damage,
+    dmabuf::{self, DmabufState},
     signals::StreamSignals,
 };
 use crate::{
@@ -43,6 +44,12 @@ const DAMAGE_REGIONS_MAX: usize = 64;
 
 /// The largest cursor image a buffer's cursor meta is offered room for.
 const CURSOR_SIDE_MAX: usize = 384;
+
+/// How many copied frames in a row a stream of dma-bufs waits through before it
+/// gives them up for shared memory. Frames are copied for the first moments,
+/// until the stream has buffers for the compositor; ones that keep coming
+/// mean it never will.
+const COPIES_BEFORE_LEAVING_DMABUF: u32 = 30;
 
 /// How often a frame that had to wait for a buffer is sent again. `PipeWire` 1.4
 /// can lose what's queued right after a consumer gives its buffers back. The
@@ -67,6 +74,10 @@ fn add_buffer(data: &mut ListenerData, pw_buffer: *mut pipewire::sys::pw_buffer)
     let Some(layout) = data.negotiated.get() else {
         return;
     };
+    if data.dmabuf.borrow().fixated().is_some() {
+        add_dma_buffer(data, pw_buffer);
+        return;
+    }
     let size = u64::from(layout.width) * u64::from(layout.height) * 4;
     let mapping = match usize::try_from(size)
         .map_err(|_| PortalError::PipeWire("Stream buffer too large".to_string()))
@@ -98,7 +109,124 @@ fn add_buffer(data: &mut ListenerData, pw_buffer: *mut pipewire::sys::pw_buffer)
         data.next_id += 1;
         (*pw_buffer).user_data = data.next_id as usize as *mut libc::c_void;
     }
-    data.signals.pool().add(data.next_id, mapping);
+    data.signals
+        .pool()
+        .add(data.next_id, Memory::Shared(mapping));
+}
+
+/// Give a new buffer a dma-buf of what the consumer and the stream settled on,
+/// a data block for each plane.
+#[expect(
+    unsafe_code,
+    reason = "a new buffer's data blocks are set through raw SPA pointers"
+)]
+fn add_dma_buffer(data: &mut ListenerData, pw_buffer: *mut pipewire::sys::pw_buffer) {
+    let buffer = match data.dmabuf.borrow().allocate() {
+        Ok(buffer) => Arc::new(buffer),
+        Err(e) => {
+            tracing::error!(error = %e, "No dma-buf for a stream buffer");
+            return;
+        }
+    };
+    // SAFETY: PipeWire passes a valid buffer with the data blocks the buffer
+    // param asked for, one for each plane, to be filled in here.
+    unsafe {
+        let spa_buffer = (*pw_buffer).buffer;
+        if spa_buffer.is_null()
+            || (*spa_buffer).datas.is_null()
+            || (*spa_buffer).n_datas as usize != buffer.planes.len()
+        {
+            tracing::error!(
+                planes = buffer.planes.len(),
+                "A stream buffer doesn't have a data block for each plane"
+            );
+            return;
+        }
+        for (index, plane) in buffer.planes.iter().enumerate() {
+            let block = &mut *(*spa_buffer).datas.add(index);
+            let Ok(size) = u32::try_from(plane.size) else {
+                return;
+            };
+            block.type_ = libspa::sys::SPA_DATA_DmaBuf;
+            block.flags = libspa::sys::SPA_DATA_FLAG_READWRITE;
+            block.fd = i64::from(std::os::fd::AsRawFd::as_raw_fd(&plane.fd));
+            block.mapoffset = 0;
+            block.maxsize = size;
+            block.data = std::ptr::null_mut();
+            if !block.chunk.is_null() {
+                let chunk = &mut *block.chunk;
+                chunk.offset = plane.offset;
+                chunk.size = size;
+                chunk.stride = i32::try_from(plane.stride).unwrap_or(0);
+                chunk.flags = 0;
+            }
+        }
+        data.next_id += 1;
+        (*pw_buffer).user_data = data.next_id as usize as *mut libc::c_void;
+    }
+    data.signals.pool().add(data.next_id, Memory::Dma(buffer));
+}
+
+/// Where a format with modifiers leaves the stream.
+enum Settled {
+    /// The stream chose a modifier and offered it: The consumer negotiates it
+    /// next.
+    Waiting,
+    /// The format is fixed.
+    Fixed(dmabuf::Fixated),
+    /// Allocating failed: Shared memory alone is offered instead.
+    SharedMemory,
+}
+
+/// Offer `pods` as the stream's formats.
+fn update_formats(stream: &pipewire::stream::Stream, pods: &[Vec<u8>]) {
+    let mut params: Vec<_> = pods.iter().map(|bytes| pod_from(bytes)).collect();
+    if let Err(e) = stream.update_params(&mut params) {
+        tracing::warn!(error = %e, "Failed to offer the formats");
+    }
+}
+
+/// A consumer negotiated a format with modifiers. If it left several, the
+/// stream picks one by allocating a test buffer and offers just that; if it's
+/// one, buffers of it are what the stream is to allocate.
+fn settle_on_dmabuf(
+    stream: &pipewire::stream::Stream,
+    data: &ListenerData,
+    layout: Layout,
+    modifiers: &dmabuf::FormatModifiers,
+) -> Settled {
+    let step = if modifiers.fixate {
+        data.dmabuf
+            .borrow_mut()
+            .choose(layout.format, &modifiers.values)
+            .map(Err)
+    } else {
+        data.dmabuf
+            .borrow_mut()
+            .fix(layout.format, modifiers.values[0])
+            .map(Ok)
+    };
+    match step {
+        Ok(Ok(fixated)) => Settled::Fixed(fixated),
+        Ok(Err(pods)) => {
+            // The format is settled by the offer that comes back; until then
+            // there are no buffers.
+            data.negotiated.set(None);
+            data.signals.pool().negotiated(None, false);
+            data.dmabuf.borrow_mut().unfix();
+            update_formats(stream, &pods);
+            Settled::Waiting
+        }
+        Err(e) => {
+            tracing::info!(error = %e, "DMA-BUFs fall back to shared memory");
+            data.negotiated.set(None);
+            data.signals.pool().negotiated(None, false);
+            let mut state = data.dmabuf.borrow_mut();
+            state.set_offer(None);
+            update_formats(stream, &state.shm_only());
+            Settled::SharedMemory
+        }
+    }
 }
 
 /// Configuration for creating a PipeWire video stream.
@@ -137,6 +265,8 @@ struct ListenerData {
     /// The interval of the offered rate, which applies until a consumer
     /// negotiates one.
     offered_interval: u64,
+    /// What's offered as dma-bufs and what the consumer settled on.
+    dmabuf: Rc<RefCell<DmabufState>>,
 }
 
 /// A picture's size and SPA pixel format.
@@ -292,8 +422,14 @@ pub struct PipeWireVideoStream {
     in_place: bool,
     /// Times the newest frame is still to be sent again.
     repeats: u8,
+    /// Copied frames in a row that a stream of dma-bufs couldn't take.
+    copies_in_dmabuf: u32,
     /// The negotiated interval and whether the stream is running.
     signals: Arc<StreamSignals>,
+    /// What's offered as dma-bufs and what the consumer settled on.
+    dmabuf: Rc<RefCell<DmabufState>>,
+    /// The version of the compositor's DMA-BUF offer that's been taken up.
+    dmabuf_version: u64,
     /// The underlying PipeWire stream.
     // SAFETY: StreamBox borrows from CoreBox, but we ensure streams are destroyed
     // before the core in run_thread() cleanup. The 'static is a lifetime erasure
@@ -354,6 +490,8 @@ impl PipeWireVideoStream {
         let offered_interval = interval_nanos(config.framerate.max(1), 1).unwrap_or(0);
         let signals = Arc::new(StreamSignals::new(offered_interval));
         let dequeued = Dequeued::default();
+        let dmabuf = Rc::new(RefCell::new(DmabufState::new(config.framerate)));
+        dmabuf.borrow_mut().set_shm_format(param_bytes[0].clone());
         let listener = Self::listen(
             &stream,
             ListenerData {
@@ -365,6 +503,7 @@ impl PipeWireVideoStream {
                 resend_cursor: Arc::clone(&resend_cursor),
                 signals: Arc::clone(&signals),
                 offered_interval,
+                dmabuf: Rc::clone(&dmabuf),
             },
         )?;
         // Connect as an output (we produce frames).
@@ -413,7 +552,10 @@ impl PipeWireVideoStream {
             waited: false,
             in_place: false,
             repeats: 0,
+            copies_in_dmabuf: 0,
             signals,
+            dmabuf,
+            dmabuf_version: 0,
             stream,
             node_id,
             sequence: 0,
@@ -440,9 +582,23 @@ impl PipeWireVideoStream {
                     return;
                 }
                 let layout = param.and_then(negotiated_layout);
+                let modifiers = param.and_then(dmabuf::negotiated_modifiers);
+                let mut dma = None;
+                if let (Some(layout), Some(modifiers)) = (layout, &modifiers) {
+                    match settle_on_dmabuf(stream, data, layout, modifiers) {
+                        Settled::Waiting | Settled::SharedMemory => return,
+                        Settled::Fixed(fixated) => dma = Some(fixated),
+                    }
+                } else {
+                    data.dmabuf.borrow_mut().unfix();
+                }
                 data.negotiated.set(layout);
-                data.signals.pool().negotiated(layout);
-                if let Some(buffers) = layout.and_then(buffers_pod) {
+                data.signals.pool().negotiated(layout, dma.is_some());
+                let buffers = match &dma {
+                    Some(fixated) => dmabuf::buffers_pod(fixated.planes),
+                    None => layout.and_then(buffers_pod),
+                };
+                if let Some(buffers) = buffers {
                     let mut params: Vec<_> = std::iter::once(&buffers)
                         .chain(&data.meta_params)
                         .map(|bytes| pod_from(bytes))
@@ -486,6 +642,7 @@ impl PipeWireVideoStream {
                         format: libspa::sys::SPA_VIDEO_FORMAT_BGRx,
                     },
                     config.framerate,
+                    None,
                 ),
             )?,
             built(
@@ -519,7 +676,11 @@ impl PipeWireVideoStream {
     /// - size = width x height
     /// - framerate = 0/1, so a variable rate
     /// - maxFramerate = 1/1 to num/1, num/1 by default
-    fn build_video_format_pod(layout: Layout, framerate: u32) -> Option<Vec<u8>> {
+    pub(super) fn build_video_format_pod(
+        layout: Layout,
+        framerate: u32,
+        modifiers: Option<&[u64]>,
+    ) -> Option<Vec<u8>> {
         let Layout {
             width,
             height,
@@ -545,8 +706,9 @@ impl PipeWireVideoStream {
         let spa_media_subtype_raw = libspa::sys::SPA_MEDIA_SUBTYPE_raw;
         // The frames' own order, with BGRx for a consumer that only takes that.
         let bgrx = libspa::sys::SPA_VIDEO_FORMAT_BGRx;
-        let formats = if format == bgrx {
-            Value::Id(Id(bgrx))
+        // With modifiers it's one format: They're the modifiers of its DRM format.
+        let formats = if format == bgrx || modifiers.is_some() {
+            Value::Id(Id(format))
         } else {
             Value::Choice(pod::ChoiceValue::Id(libspa::utils::Choice(
                 libspa::utils::ChoiceFlags::empty(),
@@ -565,50 +727,54 @@ impl PipeWireVideoStream {
         let mut buffer = Vec::<u8>::with_capacity(1024);
         let mut cursor = std::io::Cursor::new(&mut buffer);
 
+        let mut properties = vec![
+            pod::Property {
+                key: spa_format_media_type,
+                flags: pod::PropertyFlags::empty(),
+                value: Value::Id(Id(spa_media_type_video)),
+            },
+            pod::Property {
+                key: spa_format_media_subtype,
+                flags: pod::PropertyFlags::empty(),
+                value: Value::Id(Id(spa_media_subtype_raw)),
+            },
+            pod::Property {
+                key: spa_format_video_format,
+                flags: pod::PropertyFlags::empty(),
+                value: formats,
+            },
+            pod::Property {
+                key: spa_format_video_size,
+                flags: pod::PropertyFlags::empty(),
+                value: Value::Rectangle(libspa::utils::Rectangle { width, height }),
+            },
+            pod::Property {
+                key: spa_format_video_framerate,
+                flags: pod::PropertyFlags::empty(),
+                value: Value::Fraction(libspa::utils::Fraction { num: 0, denom: 1 }),
+            },
+            pod::Property {
+                key: libspa::sys::SPA_FORMAT_VIDEO_maxFramerate,
+                flags: pod::PropertyFlags::empty(),
+                value: Value::Choice(pod::ChoiceValue::Fraction(libspa::utils::Choice(
+                    libspa::utils::ChoiceFlags::empty(),
+                    libspa::utils::ChoiceEnum::Range {
+                        default: max_framerate,
+                        min: libspa::utils::Fraction { num: 1, denom: 1 },
+                        max: max_framerate,
+                    },
+                ))),
+            },
+        ];
+        if let Some(property) = modifiers.and_then(dmabuf::modifier_property) {
+            properties.push(property);
+        }
         let result = PodSerializer::serialize(
             &mut cursor,
             &Value::Object(pod::Object {
                 type_: spa_type_object_format,
                 id: spa_param_enum_format,
-                properties: vec![
-                    pod::Property {
-                        key: spa_format_media_type,
-                        flags: pod::PropertyFlags::empty(),
-                        value: Value::Id(Id(spa_media_type_video)),
-                    },
-                    pod::Property {
-                        key: spa_format_media_subtype,
-                        flags: pod::PropertyFlags::empty(),
-                        value: Value::Id(Id(spa_media_subtype_raw)),
-                    },
-                    pod::Property {
-                        key: spa_format_video_format,
-                        flags: pod::PropertyFlags::empty(),
-                        value: formats,
-                    },
-                    pod::Property {
-                        key: spa_format_video_size,
-                        flags: pod::PropertyFlags::empty(),
-                        value: Value::Rectangle(libspa::utils::Rectangle { width, height }),
-                    },
-                    pod::Property {
-                        key: spa_format_video_framerate,
-                        flags: pod::PropertyFlags::empty(),
-                        value: Value::Fraction(libspa::utils::Fraction { num: 0, denom: 1 }),
-                    },
-                    pod::Property {
-                        key: libspa::sys::SPA_FORMAT_VIDEO_maxFramerate,
-                        flags: pod::PropertyFlags::empty(),
-                        value: Value::Choice(pod::ChoiceValue::Fraction(libspa::utils::Choice(
-                            libspa::utils::ChoiceFlags::empty(),
-                            libspa::utils::ChoiceEnum::Range {
-                                default: max_framerate,
-                                min: libspa::utils::Fraction { num: 1, denom: 1 },
-                                max: max_framerate,
-                            },
-                        ))),
-                    },
-                ],
+                properties,
             }),
         );
 
@@ -798,8 +964,22 @@ impl PipeWireVideoStream {
             };
         }
         let layout = Layout::of(&frame);
+        let dma = self.signals.pool().is_dma();
+        if dma {
+            self.copies_in_dmabuf += 1;
+            if self.copies_in_dmabuf >= COPIES_BEFORE_LEAVING_DMABUF {
+                self.copies_in_dmabuf = 0;
+                self.leave_dmabuf();
+            }
+        }
         if layout != self.offered {
-            self.offer(layout)?;
+            if dma && (layout.width, layout.height) == (self.offered.width, self.offered.height) {
+                // Only the shared-memory format's pixel order differs, which
+                // isn't worth renegotiating buffers that work.
+                self.note_shm_layout(layout);
+            } else {
+                self.offer(layout)?;
+            }
         }
         if let Some(replaced) = self.newest.replace(frame)
             && self.pending
@@ -814,6 +994,7 @@ impl PipeWireVideoStream {
     /// Send the newest frame if it's waiting, or the stream restarted, and the
     /// consumer can take it now.
     pub(super) fn flush(&mut self) -> Result<(), PortalError> {
+        self.follow_dmabuf_offer();
         // Capture waits for a buffer, which only a cycle brings back.
         if self.signals.is_streaming() && self.signals.pool().is_waiting() {
             self.run_cycle_if_due();
@@ -869,14 +1050,71 @@ impl PipeWireVideoStream {
         self.last_cycle = Instant::now();
     }
 
+    /// Take up what the compositor takes as DMA-BUFs when it changes: Offer
+    /// those formats beside the shared-memory one, or only the shared-memory
+    /// one when there's nothing.
+    fn follow_dmabuf_offer(&mut self) {
+        let (version, offer) = self.signals.dmabuf_offer();
+        if version == self.dmabuf_version {
+            return;
+        }
+        self.dmabuf_version = version;
+        // Said once the formats are offered, below.
+        let applied = |signals: &StreamSignals| signals.dmabuf_applied(version);
+        let offering = self.dmabuf.borrow_mut().set_offer(offer);
+        tracing::debug!(node_id = self.node_id, offering, "DMA-BUF offer changed");
+        let pods = self.dmabuf.borrow().enum_formats();
+        let mut params: Vec<_> = pods.iter().map(|bytes| pod_from(bytes)).collect();
+        if let Err(e) = self.stream.update_params(&mut params) {
+            tracing::warn!(node_id = self.node_id, error = %e, "Failed to offer the DMA-BUF formats");
+        }
+        applied(&self.signals);
+        self.unsent_damage = Damage::Whole;
+    }
+
+    /// Frames that must be copied can't go into dma-bufs: Offer shared memory
+    /// alone until the compositor's offer changes.
+    fn leave_dmabuf(&mut self) {
+        let pods = {
+            let mut state = self.dmabuf.borrow_mut();
+            state.set_offer(None);
+            state.shm_only()
+        };
+        tracing::info!(
+            node_id = self.node_id,
+            "Frames are copied: Offering shared memory only"
+        );
+        let mut params: Vec<_> = pods.iter().map(|bytes| pod_from(bytes)).collect();
+        if let Err(e) = self.stream.update_params(&mut params) {
+            tracing::warn!(node_id = self.node_id, error = %e, "Failed to offer shared memory");
+        }
+    }
+
+    /// Remember the layout shared-memory frames have, to offer with the next
+    /// format change.
+    fn note_shm_layout(&mut self, layout: Layout) {
+        if let Some(format) = Self::build_video_format_pod(layout, self.framerate, None) {
+            self.dmabuf.borrow_mut().set_shm_format(format);
+            self.offered = layout;
+        }
+    }
+
     /// Offer the format again with another layout.
     fn offer(&mut self, layout: Layout) -> Result<(), PortalError> {
-        let format = Self::build_video_format_pod(layout, self.framerate).ok_or_else(|| {
-            PortalError::PipeWire("Failed to build SPA video format pod".to_string())
-        })?;
+        let format =
+            Self::build_video_format_pod(layout, self.framerate, None).ok_or_else(|| {
+                PortalError::PipeWire("Failed to build SPA video format pod".to_string())
+            })?;
         tracing::debug!(node_id = self.node_id, ?layout, "Offering a new format");
+        // DMA-BUF formats stay on offer beside the new shared-memory one.
+        let pods = {
+            let mut state = self.dmabuf.borrow_mut();
+            state.set_shm_format(format);
+            state.enum_formats()
+        };
+        let mut params: Vec<_> = pods.iter().map(|bytes| pod_from(bytes)).collect();
         self.stream
-            .update_params(&mut [pod_from(&format)])
+            .update_params(&mut params)
             .map_err(|e| PortalError::PipeWire(format!("Failed to offer a new format: {e}")))?;
         self.offered = layout;
         self.unsent_damage = Damage::Whole;
@@ -931,6 +1169,7 @@ impl PipeWireVideoStream {
         self.pending = false;
         self.waited = false;
         self.repeats = 0;
+        self.copies_in_dmabuf = 0;
         if !std::mem::replace(&mut self.in_place, true) {
             tracing::debug!(
                 node_id = self.node_id,
@@ -956,6 +1195,11 @@ impl PipeWireVideoStream {
         };
         let layout = Layout::of(frame);
         if !cursor_only && !negotiated.takes(layout) {
+            return Ok(false);
+        }
+        // A copied picture can't go into a dma-buf; it waits for one the
+        // compositor wrote, or for the stream to leave dma-bufs.
+        if !cursor_only && self.signals.pool().is_dma() {
             return Ok(false);
         }
         self.collect();
@@ -1123,9 +1367,17 @@ fn fill_buffer(
     }
     // SAFETY: `datas` points at `n_datas` data blocks, and there's at least one.
     let block = unsafe { &mut *(*spa_buffer).datas };
-    if block.data.is_null() {
+    // A dma-buf isn't mapped: The compositor writes it and the consumer imports
+    // it, and nothing here copies into it.
+    let dma = block.type_ == libspa::sys::SPA_DATA_DmaBuf;
+    if block.data.is_null() && !dma {
         return Err(PortalError::PipeWire(
             "PipeWire buffer data not mapped".to_string(),
+        ));
+    }
+    if dma && matches!(picture, Picture::Copied { .. }) {
+        return Err(PortalError::PipeWire(
+            "A frame can't be copied into a dma-buf".to_string(),
         ));
     }
 
@@ -1162,9 +1414,14 @@ fn fill_buffer(
     if !block.chunk.is_null() {
         // SAFETY: a data block's chunk is valid as long as its buffer is.
         let chunk = unsafe { &mut *block.chunk };
-        chunk.offset = 0;
-        chunk.size = if cursor_only { 0 } else { stride * height };
-        chunk.stride = stride as i32;
+        if dma {
+            // The offset and stride are the driver's, set with the buffer.
+            chunk.size = if cursor_only { 0 } else { block.maxsize };
+        } else {
+            chunk.offset = 0;
+            chunk.size = if cursor_only { 0 } else { stride * height };
+            chunk.stride = stride as i32;
+        }
         // A recycled buffer keeps the last chunk's flags.
         chunk.flags = if cursor_only {
             libspa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32
@@ -1462,6 +1719,7 @@ mod tests {
                 format: libspa::sys::SPA_VIDEO_FORMAT_RGBx,
             },
             30,
+            None,
         );
         assert!(pod.is_some());
         let bytes = pod.unwrap();

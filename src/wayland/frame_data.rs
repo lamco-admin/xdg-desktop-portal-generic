@@ -12,7 +12,7 @@ use std::{
 };
 
 use super::screencopy::BufferFormatInfo;
-use crate::pipewire::{Lend, Mapping};
+use crate::pipewire::{Lend, Mapping, Memory};
 
 /// The most buffers one capture lends its consumer. With all of them held,
 /// frames are copied into memory of their own.
@@ -217,7 +217,7 @@ impl DirectPool {
             .map_or(Lend::Copy, |memory| Lend::Buffer {
                 id,
                 generation: self.generation,
-                memory: Arc::clone(memory),
+                memory: Memory::Shared(Arc::clone(memory)),
             })
     }
 
