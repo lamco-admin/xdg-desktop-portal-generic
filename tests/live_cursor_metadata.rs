@@ -10,6 +10,10 @@
 //! With `CURSOR_LATE_POINTER` set, the pointer appears after capture starts and
 //! is removed at the end, which the stream reports as no pointer. That holds
 //! only where the virtual pointer is the seat's only one.
+//! With `CURSOR_EXTERNAL` set, for a compositor without virtual pointers, the
+//! test prints `READY <width>x<height>` once capture has started and waits
+//! while something else, such as a VM's tablet, moves the pointer to (100, 100),
+//! (400, 300) and (640, 360), in that order.
 #![expect(
     clippy::expect_used,
     reason = "integration tests run as a separate crate where the library's cfg(test) allowance does not apply; expect is acceptable in test setup"
@@ -284,7 +288,8 @@ fn consume(node_id: u32, seen: mpsc::Sender<Seen>, stop: &mpsc::Receiver<()>) {
 async fn a_metadata_stream_carries_the_pointer() {
     let transform = output_transform();
     let late = std::env::var_os("CURSOR_LATE_POINTER").is_some();
-    let early = (!late).then(Pointer::create);
+    let external = std::env::var_os("CURSOR_EXTERNAL").is_some();
+    let early = (!late && !external).then(Pointer::create);
 
     let connection = WaylandConnection::connect().expect("compositor");
     let capable = connection.available_protocols().cursor_capture;
@@ -328,15 +333,20 @@ async fn a_metadata_stream_carries_the_pointer() {
         })
         .expect("start capture");
     thread::sleep(Duration::from_millis(500));
-    let pointer = early.unwrap_or_else(Pointer::create);
+    let pointer = (!external).then(|| early.unwrap_or_else(Pointer::create));
     thread::sleep(Duration::from_millis(200));
 
-    for (x, y) in [(100, 100), (400, 300), (640, 360)] {
-        pointer.move_to(x, y, upright);
-        thread::sleep(Duration::from_millis(300));
+    if let Some(pointer) = &pointer {
+        for (x, y) in [(100, 100), (400, 300), (640, 360)] {
+            pointer.move_to(x, y, upright);
+            thread::sleep(Duration::from_millis(300));
+        }
+    } else {
+        println!("READY {}x{}", output.width, output.height);
+        thread::sleep(Duration::from_secs(10));
     }
 
-    if late {
+    if late && let Some(pointer) = &pointer {
         pointer.remove();
         thread::sleep(Duration::from_millis(500));
     }
@@ -348,7 +358,8 @@ async fn a_metadata_stream_carries_the_pointer() {
 
     let buffers: Vec<Seen> = seen.try_iter().collect();
     if capable {
-        check(&buffers, moves, late);
+        // A VM's tablet rounds to its own coordinates.
+        check(&buffers, moves, late, if external { 2 } else { 0 });
     } else {
         println!("no cursor capture here: {} buffers", buffers.len());
         assert!(
@@ -359,7 +370,10 @@ async fn a_metadata_stream_carries_the_pointer() {
 }
 
 /// The stream followed every move, sent the image and updated a still picture.
-fn check(buffers: &[Seen], moves: [(i32, i32); 3], late: bool) {
+fn check(buffers: &[Seen], moves: [(i32, i32); 3], late: bool, tolerance: i32) {
+    let near = |at: &(i32, i32), to: (i32, i32)| {
+        (at.0 - to.0).abs() <= tolerance && (at.1 - to.1).abs() <= tolerance
+    };
     for buffer in buffers {
         println!("{buffer:?}");
     }
@@ -369,12 +383,15 @@ fn check(buffers: &[Seen], moves: [(i32, i32); 3], late: bool) {
         .map(|b| b.position)
         .collect();
     for expected in moves {
-        assert!(positions.contains(&expected), "no update at {expected:?}");
+        assert!(
+            positions.iter().any(|at| near(at, expected)),
+            "no update at {expected:?}"
+        );
     }
-    assert_eq!(
-        positions.last(),
-        Some(&moves[2]),
-        "the last update is the last move"
+    assert!(
+        positions.last().is_some_and(|at| near(at, moves[2])),
+        "the last update is the last move: {:?}",
+        positions.last()
     );
     if late {
         assert_eq!(

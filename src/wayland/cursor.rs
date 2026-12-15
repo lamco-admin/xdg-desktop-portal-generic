@@ -297,9 +297,9 @@ fn buffer_position(
 /// premultiplied BGRA image with its hotspot.
 ///
 /// The protocol gives the hotspot "in buffer coordinates", so it's corrected
-/// with the pixels. wlroots (read 2026-12, `cursor_front_buffer`) sends a
-/// rotated image with an upright hotspot, which puts the hotspot wrong on a
-/// rotated output there. On an unrotated output both readings agree.
+/// with the pixels. wlroots up to at least b419b7c3 (2026-12) sends a rotated
+/// image with an upright hotspot, which puts the hotspot wrong on a rotated
+/// output there. On an unrotated output both readings agree.
 fn upright_image(
     data: &[u8],
     (width, height, stride): (u32, u32, u32),
@@ -332,13 +332,15 @@ fn upright_image(
         }
     }
 
+    // A hotspot is a point between pixels, as wlroots maps a hardware cursor's:
+    // (0, 0) is the image's corner, so it turns onto a corner.
     let hotspot = correction.map_point(
         PicturePoint {
             x: hotspot.0,
             y: hotspot.1,
         },
-        width,
-        height,
+        width + 1,
+        height + 1,
     );
     CursorImage {
         width: out_width,
@@ -394,7 +396,7 @@ mod tests {
         );
         assert_eq!((image.width, image.height), (2, 3));
         assert_eq!(numbers(&image), [3, 0, 4, 1, 5, 2]);
-        assert_eq!(image.hotspot, (1, 2));
+        assert_eq!(image.hotspot, (2, 2));
     }
 
     #[test]
