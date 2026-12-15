@@ -246,6 +246,11 @@ impl ActiveExtCapture {
                     self.lent
                         .borrow(shm, qh, id, generation, &memory, &buf.format);
                 frame.attach_buffer(&buffer);
+                tracing::trace!(
+                    node_id,
+                    rects = declare.len(),
+                    "Declaring what the buffer lacks"
+                );
                 for rect in declare {
                     frame.damage_buffer(rect.x, rect.y, rect.width, rect.height);
                 }
@@ -972,6 +977,7 @@ impl ExtCaptureState {
         // A lent buffer goes to the consumer as the compositor wrote it: The
         // direct channel's is the frame itself, the stream's is queued.
         let in_place = borrowed.is_some();
+        let lent = borrowed;
         let (data, borrowed) = match borrowed {
             Some(id) if self.frame_tx.is_some() => (capture.direct.frame(id), None),
             Some(id) => (FrameData::default(), Some(id)),
@@ -984,7 +990,7 @@ impl ExtCaptureState {
             ),
         };
         let damage_regions = std::mem::take(&mut capture.pending_damage);
-        capture.lent.captured(borrowed, &damage_regions);
+        capture.lent.captured(lent, &damage_regions);
         Some(Finished {
             data,
             width: buf.format.width,
