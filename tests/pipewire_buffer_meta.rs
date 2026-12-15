@@ -1,0 +1,387 @@
+//! The PipeWire stream's buffers carry each frame's transform as
+//! `SPA_META_VideoTransform` and its presentation time in `SPA_META_Header`, read
+//! back by a consumer on the same daemon.
+//!
+//! Both tests are ignored by default. The first needs a running PipeWire
+//! daemon:
+//! `cargo test --test pipewire_buffer_meta each_buffer -- --ignored`.
+//! The second also needs `WAYLAND_DISPLAY` to name a wlroots compositor with
+//! one output whose content keeps changing:
+//! `cargo test --test pipewire_buffer_meta live_compositor -- --ignored --nocapture`.
+#![expect(
+    clippy::expect_used,
+    reason = "integration tests run as a separate crate where the library's cfg(test) allowance does not apply; expect is acceptable in test setup"
+)]
+
+use std::{
+    sync::{Arc, atomic::Ordering, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+use lamco_frame_orientation::FrameTransform;
+use libspa::{
+    buffer::meta::{MetaHeader, MetaVideoTransform},
+    pod::{self, Pod, Value, serialize::PodSerializer},
+    utils::{Direction, Id},
+};
+use pipewire::{
+    loop_::Timeout,
+    properties::properties,
+    stream::{StreamBox, StreamFlags},
+};
+use xdg_desktop_portal_generic::{
+    CursorMode,
+    health::{PortalHealthEvent, health_channel},
+    pipewire::{PipeWireManager, StreamConfig},
+    wayland::{CaptureCommand, WaylandConnection},
+};
+
+const WIDTH: u32 = 64;
+const HEIGHT: u32 = 32;
+const XRGB8888: u32 = 1;
+
+/// An EnumFormat for raw BGRx video of any size and rate.
+fn bgrx_format() -> Vec<u8> {
+    let property = |key, value| pod::Property {
+        key,
+        flags: pod::PropertyFlags::empty(),
+        value,
+    };
+    let mut bytes = Vec::new();
+    PodSerializer::serialize(
+        std::io::Cursor::new(&mut bytes),
+        &Value::Object(pod::Object {
+            type_: libspa::sys::SPA_TYPE_OBJECT_Format,
+            id: libspa::sys::SPA_PARAM_EnumFormat,
+            properties: vec![
+                property(
+                    libspa::sys::SPA_FORMAT_mediaType,
+                    Value::Id(Id(libspa::sys::SPA_MEDIA_TYPE_video)),
+                ),
+                property(
+                    libspa::sys::SPA_FORMAT_mediaSubtype,
+                    Value::Id(Id(libspa::sys::SPA_MEDIA_SUBTYPE_raw)),
+                ),
+                property(
+                    libspa::sys::SPA_FORMAT_VIDEO_format,
+                    Value::Id(Id(libspa::sys::SPA_VIDEO_FORMAT_BGRx)),
+                ),
+            ],
+        }),
+    )
+    .expect("format pod");
+    bytes
+}
+
+/// A meta param asking for each buffer's `meta_type` area.
+fn meta_param(meta_type: u32, size: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    PodSerializer::serialize(
+        std::io::Cursor::new(&mut bytes),
+        &Value::Object(pod::Object {
+            type_: libspa::sys::SPA_TYPE_OBJECT_ParamMeta,
+            id: libspa::sys::SPA_PARAM_Meta,
+            properties: vec![
+                pod::Property {
+                    key: libspa::sys::SPA_PARAM_META_type,
+                    flags: pod::PropertyFlags::empty(),
+                    value: Value::Id(Id(meta_type)),
+                },
+                pod::Property {
+                    key: libspa::sys::SPA_PARAM_META_size,
+                    flags: pod::PropertyFlags::empty(),
+                    value: Value::Int(i32::try_from(size).expect("meta size")),
+                },
+            ],
+        }),
+    )
+    .expect("meta pod");
+    bytes
+}
+
+/// What a consumer reads of one buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Seen {
+    transform: u32,
+    pts: i64,
+    /// `CLOCK_MONOTONIC` when the consumer got the buffer.
+    received_at: i64,
+}
+
+fn monotonic_nanos() -> i64 {
+    let time = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC).expect("clock");
+    i64::try_from(Duration::from(time).as_nanos()).expect("nanoseconds")
+}
+
+/// Connects to `node_id` and sends what every buffer it gets says, until
+/// `stop` says so.
+fn consume(node_id: u32, seen: mpsc::Sender<Seen>, stop: &mpsc::Receiver<()>) {
+    let mainloop = pipewire::main_loop::MainLoopBox::new(None).expect("main loop");
+    let context = pipewire::context::ContextBox::new(mainloop.loop_(), None).expect("context");
+    let core = context.connect(None).expect("a running PipeWire daemon");
+    let stream = StreamBox::new(
+        &core,
+        "video-transform-test",
+        properties! {
+            "media.type" => "Video",
+            "media.category" => "Capture",
+            "media.role" => "Screen",
+        },
+    )
+    .expect("consumer stream");
+    let _listener = stream
+        .add_local_listener_with_user_data(seen)
+        .process(|stream, seen| {
+            let Some(buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            if let (Some(transform), Some(header)) = (
+                buffer.find_meta::<MetaVideoTransform>(),
+                buffer.find_meta::<MetaHeader>(),
+            ) {
+                let _ = seen.send(Seen {
+                    transform: transform.as_raw().transform,
+                    pts: header.pts(),
+                    received_at: monotonic_nanos(),
+                });
+            }
+        })
+        .register()
+        .expect("listener");
+    let format = bgrx_format();
+    // PipeWire gives a buffer only the metas both ends offer, so the consumer
+    // asks for these, as OBS does.
+    let transform_meta = meta_param(
+        libspa::sys::SPA_META_VideoTransform,
+        std::mem::size_of::<libspa::sys::spa_meta_videotransform>(),
+    );
+    let header_meta = meta_param(
+        libspa::sys::SPA_META_Header,
+        std::mem::size_of::<libspa::sys::spa_meta_header>(),
+    );
+    stream
+        .connect(
+            Direction::Input,
+            Some(node_id),
+            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
+            &mut [
+                Pod::from_bytes(&format).expect("format pod"),
+                Pod::from_bytes(&transform_meta).expect("meta pod"),
+                Pod::from_bytes(&header_meta).expect("meta pod"),
+            ],
+        )
+        .expect("connect to the portal's stream");
+    while stop.try_recv().is_err() {
+        mainloop
+            .loop_()
+            .iterate(Timeout::Finite(Duration::from_millis(10)));
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a running PipeWire daemon"]
+async fn each_buffer_carries_its_frames_transform_and_presentation_time() {
+    let manager = PipeWireManager::start().expect("PipeWire manager");
+    let ids = manager
+        .create_stream(StreamConfig {
+            source_id: 1,
+            width: WIDTH,
+            height: HEIGHT,
+            framerate: 30,
+        })
+        .await
+        .expect("portal stream");
+    let node_id = ids.node_id;
+
+    let (seen_tx, seen) = mpsc::channel();
+    let (stop_tx, stop) = mpsc::channel();
+    let consumer = thread::spawn(move || consume(node_id, seen_tx, &stop));
+
+    let pixels = vec![0_u8; (WIDTH * HEIGHT * 4) as usize];
+    for (transform, presentation_time) in [
+        (FrameTransform::Turned90, Some(Duration::new(12, 345))),
+        (FrameTransform::MirroredTurned270, None),
+        (FrameTransform::VerticalFlip, Some(Duration::new(5_000, 1))),
+        (FrameTransform::Upright, None),
+    ] {
+        let sent = (
+            transform.wl_code(),
+            presentation_time.map_or(-1, |time| i64::try_from(time.as_nanos()).expect("pts")),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut received = None;
+        while received != Some(sent) && Instant::now() < deadline {
+            manager.queue_buffer(
+                node_id,
+                pixels.clone(),
+                WIDTH,
+                HEIGHT,
+                WIDTH * 4,
+                XRGB8888,
+                transform,
+                presentation_time,
+            );
+            received = seen
+                .recv_timeout(Duration::from_millis(50))
+                .ok()
+                .map(|got| (got.transform, got.pts));
+        }
+        assert_eq!(received, Some(sent), "{transform:?}");
+    }
+
+    let _ = stop_tx.send(());
+    consumer.join().expect("consumer thread");
+}
+
+#[tokio::test]
+#[ignore = "needs PipeWire and a wlroots compositor"]
+async fn live_compositor_presentation_time_reaches_the_consumer() {
+    let started = monotonic_nanos();
+    let mut connection = WaylandConnection::connect().expect("compositor");
+    let (health_tx, mut health) = health_channel();
+    connection.set_health_sender(health_tx);
+    let manager = Arc::new(PipeWireManager::start().expect("PipeWire manager"));
+    let (stop, shared, capture_tx, event_loop) =
+        connection.spawn_event_loop_with_frame_channel(Arc::clone(&manager), None);
+
+    let output = shared
+        .lock()
+        .expect("state")
+        .sources
+        .first()
+        .cloned()
+        .expect("an output");
+    let node_id = manager
+        .create_stream(StreamConfig {
+            source_id: output.id,
+            width: output.width,
+            height: output.height,
+            framerate: 60,
+        })
+        .await
+        .expect("portal stream")
+        .node_id;
+    let (seen_tx, seen) = mpsc::channel();
+    let (consumer_stop_tx, consumer_stop) = mpsc::channel();
+    let consumer = thread::spawn(move || consume(node_id, seen_tx, &consumer_stop));
+    // Let the consumer link before the first frame is queued.
+    thread::sleep(Duration::from_millis(500));
+
+    capture_tx
+        .send(CaptureCommand::StartCapture {
+            output_global_name: output.id,
+            node_id,
+            width: output.width,
+            height: output.height,
+            cursor_mode: CursorMode::Hidden,
+        })
+        .expect("start capture");
+    thread::sleep(Duration::from_secs(3));
+
+    stop.store(true, Ordering::SeqCst);
+    event_loop.join().expect("event loop");
+    let _ = consumer_stop_tx.send(());
+    consumer.join().expect("consumer thread");
+
+    let mut ages = Vec::new();
+    let mut waits = Vec::new();
+    while let Ok(event) = health.try_recv() {
+        if let PortalHealthEvent::FrameCaptured {
+            content_age,
+            capture_latency,
+            ..
+        } = event
+        {
+            ages.push(content_age.expect("the compositor gives a time"));
+            waits.push(capture_latency);
+        }
+    }
+    let buffers: Vec<Seen> = seen.try_iter().collect();
+    let delays: Vec<i64> = buffers
+        .iter()
+        .map(|buffer| buffer.received_at - buffer.pts)
+        .collect();
+    println!(
+        "{} frames captured, {} buffers consumed",
+        ages.len(),
+        buffers.len()
+    );
+    ages.sort();
+    waits.sort();
+    let mut sorted = delays.clone();
+    sorted.sort_unstable();
+    let middle = |v: &[Duration]| {
+        (
+            v.first().copied(),
+            v.get(v.len() / 2).copied(),
+            v.last().copied(),
+        )
+    };
+    println!(
+        "content age at arrival (min, median, max): {:?}",
+        middle(&ages)
+    );
+    println!("request to ready (min, median, max): {:?}", middle(&waits));
+    println!(
+        "sampled to consumer, ns (min, median, max): {:?} {:?} {:?}",
+        sorted.first(),
+        sorted.get(sorted.len() / 2),
+        sorted.last()
+    );
+
+    assert!(ages.len() > 30, "too few frames: {}", ages.len());
+    assert!(buffers.len() > 30, "too few buffers: {}", buffers.len());
+    // Every request is timed from when it was sent, not from the first.
+    assert!(
+        waits.last() < Some(&Duration::from_millis(500)),
+        "request to ready: {:?}",
+        waits.last()
+    );
+    assert!(buffers.iter().all(|buffer| buffer.pts > started));
+    assert!(delays.iter().all(|&delay| delay > 0));
+    assert!(buffers.windows(2).all(|pair| pair[0].pts < pair[1].pts));
+}
+
+#[test]
+#[ignore = "needs a wlroots compositor"]
+fn live_compositor_presentation_time_reaches_the_direct_channel() {
+    let started = monotonic_nanos();
+    let connection = WaylandConnection::connect().expect("compositor");
+    let (frame_tx, frames) = mpsc::channel();
+    let (stop, shared, capture_tx, event_loop) = connection
+        .spawn_event_loop_with_frame_channel(Arc::new(PipeWireManager::detached()), Some(frame_tx));
+    let output = shared
+        .lock()
+        .expect("state")
+        .sources
+        .first()
+        .cloned()
+        .expect("an output");
+    capture_tx
+        .send(CaptureCommand::StartCapture {
+            output_global_name: output.id,
+            node_id: 9001,
+            width: output.width,
+            height: output.height,
+            cursor_mode: CursorMode::Hidden,
+        })
+        .expect("start capture");
+
+    let mut times = Vec::new();
+    while times.len() < 30 {
+        let frame = frames
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a frame");
+        let sampled = frame
+            .presentation_time
+            .expect("the compositor gives a time");
+        times.push(i64::try_from(sampled.as_nanos()).expect("nanoseconds"));
+    }
+    stop.store(true, Ordering::SeqCst);
+    event_loop.join().expect("event loop");
+
+    let now = monotonic_nanos();
+    assert!(times.iter().all(|&time| time > started && time < now));
+    assert!(times.windows(2).all(|pair| pair[0] < pair[1]));
+}

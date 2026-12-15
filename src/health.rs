@@ -31,6 +31,10 @@ pub enum PortalHealthEvent {
         node_id: u32,
         /// Time from capture request to ready event.
         capture_latency: Duration,
+        /// Time from the frame's presentation time to its arrival, which
+        /// covers the compositor's copy and the delivery. `None` without a
+        /// usable presentation time.
+        content_age: Option<Duration>,
         /// Raw pixel data size in bytes.
         frame_size_bytes: usize,
         /// Monotonic frame counter for this stream.

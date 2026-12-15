@@ -51,7 +51,7 @@ use wayland_protocols::ext::{
 
 use super::{
     dispatch::WaylandState,
-    screencopy::{BufferFormatInfo, ShmFrameBuffer},
+    screencopy::{BufferFormatInfo, ShmFrameBuffer, content_age},
 };
 use crate::{pipewire::PipeWireManager, types::DamageRect, wayland::ScreenshotData};
 
@@ -157,6 +157,8 @@ pub struct ActiveExtCapture {
     pub timeout_reported: bool,
     /// When the current frame capture was initiated (for latency measurement).
     pub capture_started: Option<Instant>,
+    /// The pending frame's `presentation_time`, if the compositor has sent it.
+    pub pending_presentation_time: Option<Duration>,
     /// Earliest instant at which the next frame capture is allowed. Set to
     /// "now" on every issued request; consulted by
     /// `request_next_frame`/`pump_paced_requests` to pace the capture loop.
@@ -302,6 +304,7 @@ impl ExtCaptureState {
             created_at: Instant::now(),
             timeout_reported: false,
             capture_started: None,
+            pending_presentation_time: None,
             next_request_due: Instant::now() + self.min_frame_interval,
             paint_cursors,
             output_mode: None,
@@ -397,6 +400,7 @@ impl ExtCaptureState {
         capture.created_at = Instant::now();
         capture.timeout_reported = false;
         capture.capture_started = None;
+        capture.pending_presentation_time = None;
         capture.next_request_due = Instant::now();
     }
 
@@ -446,6 +450,7 @@ impl ExtCaptureState {
             created_at: Instant::now(),
             timeout_reported: false,
             capture_started: None,
+            pending_presentation_time: None,
             next_request_due: Instant::now(),
             paint_cursors: true,
             output_mode: None,
@@ -602,6 +607,7 @@ impl ExtCaptureState {
             frame.attach_buffer(&buf.buffer);
             frame.damage_buffer(0, 0, format.width as i32, format.height as i32);
             capture.capture_started = Some(Instant::now());
+            capture.pending_presentation_time = None;
             frame.capture();
             tracing::trace!(node_id, "Sent ext frame capture request");
         }
@@ -639,6 +645,8 @@ impl ExtCaptureState {
             .get(&node_id)
             .and_then(|c| c.capture_started)
             .map(|start| start.elapsed());
+
+        let presentation_time = self.take_presentation_time(node_id);
 
         let (data, width, height, stride, format_raw, is_screenshot, damage_regions, claim) = {
             let Some(capture) = self.captures.get_mut(&node_id) else {
@@ -722,6 +730,7 @@ impl ExtCaptureState {
                     format_raw,
                     damage_regions,
                     claim,
+                    presentation_time,
                 };
                 if tx.send(frame).is_err() {
                     tracing::warn!(node_id, "ext capture: direct frame channel closed");
@@ -731,23 +740,65 @@ impl ExtCaptureState {
                 }
             } else if let Some(pw) = &self.pipewire {
                 let transform = claim.transform().unwrap_or_default();
-                pw.queue_buffer(node_id, data, width, height, stride, format_raw, transform);
+                pw.queue_buffer(
+                    node_id,
+                    data,
+                    width,
+                    height,
+                    stride,
+                    format_raw,
+                    transform,
+                    presentation_time,
+                );
                 tracing::trace!(node_id, width, height, "Queued ext frame to PipeWire");
             }
 
-            // Emit health event for successful frame
-            if let Some(health_tx) = &self.health_tx {
-                let frame_size = (width * height * 4) as usize;
-                let _ = health_tx.try_send(crate::health::PortalHealthEvent::FrameCaptured {
-                    node_id,
-                    capture_latency: capture_latency.unwrap_or(std::time::Duration::ZERO),
-                    frame_size_bytes: frame_size,
-                    frame_number: self.frame_count,
-                    damage_region_count,
-                });
-            }
+            self.report_frame(
+                node_id,
+                capture_latency,
+                presentation_time,
+                (width * height * 4) as usize,
+                damage_region_count,
+            );
 
             self.request_next_frame(node_id, qh);
+        }
+    }
+
+    /// The delivered frame's `presentation_time`, if the compositor sent one.
+    fn take_presentation_time(&mut self, node_id: u32) -> Option<Duration> {
+        self.captures
+            .get_mut(&node_id)
+            .and_then(|c| c.pending_presentation_time.take())
+    }
+
+    /// Emit the health event for a delivered frame.
+    fn report_frame(
+        &self,
+        node_id: u32,
+        capture_latency: Option<Duration>,
+        presentation_time: Option<Duration>,
+        frame_size_bytes: usize,
+        damage_region_count: u32,
+    ) {
+        let content_age = content_age(presentation_time);
+        if let Some(health_tx) = &self.health_tx {
+            tracing::trace!(node_id, ?content_age, "ext frame delivered");
+            let _ = health_tx.try_send(crate::health::PortalHealthEvent::FrameCaptured {
+                node_id,
+                capture_latency: capture_latency.unwrap_or(Duration::ZERO),
+                content_age,
+                frame_size_bytes,
+                frame_number: self.frame_count,
+                damage_region_count,
+            });
+        }
+    }
+
+    /// Handle a `presentation_time` event from a capture frame, sent before `ready`.
+    pub fn on_frame_presentation_time(&mut self, node_id: u32, presentation_time: Duration) {
+        if let Some(capture) = self.captures.get_mut(&node_id) {
+            capture.pending_presentation_time = Some(presentation_time);
         }
     }
 
@@ -912,6 +963,7 @@ impl ExtCaptureState {
             let format = &buf.format;
             frame.damage_buffer(0, 0, format.width as i32, format.height as i32);
             capture.capture_started = Some(Instant::now());
+            capture.pending_presentation_time = None;
             frame.capture();
         }
 
@@ -983,6 +1035,7 @@ mod tests {
             created_at: Instant::now(),
             timeout_reported: false,
             capture_started: None,
+            pending_presentation_time: None,
             next_request_due: Instant::now(),
             paint_cursors: false,
             output_mode: None,

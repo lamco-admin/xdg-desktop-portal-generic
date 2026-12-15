@@ -382,6 +382,23 @@ pub struct RawFrame {
     /// number its `transform` event sent. Nothing is applied to `data` or to
     /// `damage_regions`.
     pub claim: OrientationClaim,
+    /// The time the compositor gave for this frame: `presentation_time` from
+    /// `ext-image-copy-capture`, or the one in `wlr-screencopy`'s `ready`.
+    /// wlroots gives the output's commit time on `CLOCK_MONOTONIC` in both.
+    /// `wlr-screencopy` lets a compositor use a clock with any offset.
+    pub presentation_time: Option<std::time::Duration>,
+}
+
+/// The time from a frame's presentation time to now, or `None` if it isn't a
+/// time on `CLOCK_MONOTONIC`: in the future, or implausibly old.
+pub(super) fn content_age(
+    presentation_time: Option<std::time::Duration>,
+) -> Option<std::time::Duration> {
+    let now = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)
+        .ok()
+        .map(std::time::Duration::from)?;
+    now.checked_sub(presentation_time?)
+        .filter(|age| *age < std::time::Duration::from_secs(10))
 }
 
 impl Default for RawFrame {
@@ -397,6 +414,7 @@ impl Default for RawFrame {
             format_raw: 0,
             damage_regions: Vec::new(),
             claim: OrientationClaim::Unknown,
+            presentation_time: None,
         }
     }
 }
@@ -832,7 +850,12 @@ impl ScreencopyState {
     /// The compositor has finished writing pixel data. Read from SHM,
     /// send to PipeWire (or reply channel for screenshots), and request
     /// the next frame (or remove the capture for screenshots).
-    pub fn on_frame_ready(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
+    pub fn on_frame_ready(
+        &mut self,
+        node_id: u32,
+        presentation_time: Option<std::time::Duration>,
+        qh: &QueueHandle<WaylandState>,
+    ) {
         self.frame_count += 1;
 
         // Measure capture latency
@@ -912,44 +935,76 @@ impl ScreencopyState {
             // Zero damage boxes is a whole-frame update, counted as one.
             let damage_region_count =
                 u32::try_from(damage_regions.len().max(1)).unwrap_or(u32::MAX);
-            if let Some(tx) = &self.frame_tx {
-                // Direct channel path — send raw frame data to in-process consumer
-                let frame = RawFrame {
-                    node_id,
-                    data,
-                    width,
-                    height,
-                    stride,
-                    format_raw,
-                    damage_regions,
-                    claim,
-                };
-                if tx.send(frame).is_err() {
-                    tracing::warn!(node_id, "Direct frame channel closed");
-                } else {
-                    self.frames_sent_to_channel += 1;
-                    tracing::trace!(node_id, width, height, "Sent frame via direct channel");
-                }
-            } else if let Some(pw) = &self.pipewire {
-                // PipeWire path — for external consumers
-                let transform = claim.transform().unwrap_or_default();
-                pw.queue_buffer(node_id, data, width, height, stride, format_raw, transform);
-                tracing::trace!(node_id, width, height, "Queued frame to PipeWire");
-            }
+            self.deliver(RawFrame {
+                node_id,
+                data,
+                width,
+                height,
+                stride,
+                format_raw,
+                damage_regions,
+                claim,
+                presentation_time,
+            });
 
-            // Emit health event for successful frame capture
-            if let Some(health_tx) = &self.health_tx {
-                let frame_size = (width * height * 4) as usize; // RGBA
-                let _ = health_tx.try_send(crate::health::PortalHealthEvent::FrameCaptured {
-                    node_id,
-                    capture_latency: capture_latency.unwrap_or(std::time::Duration::ZERO),
-                    frame_size_bytes: frame_size,
-                    frame_number: self.frame_count,
-                    damage_region_count,
-                });
-            }
+            self.report_frame(
+                node_id,
+                capture_latency,
+                presentation_time,
+                (width * height * 4) as usize, // RGBA
+                damage_region_count,
+            );
 
             self.request_next_frame(node_id, qh);
+        }
+    }
+
+    /// Hand a captured frame to the direct channel, or to PipeWire without one.
+    fn deliver(&mut self, frame: RawFrame) {
+        let (node_id, width, height) = (frame.node_id, frame.width, frame.height);
+        if let Some(tx) = &self.frame_tx {
+            // Direct channel path: raw frame data to an in-process consumer
+            if tx.send(frame).is_err() {
+                tracing::warn!(node_id, "Direct frame channel closed");
+            } else {
+                self.frames_sent_to_channel += 1;
+                tracing::trace!(node_id, width, height, "Sent frame via direct channel");
+            }
+        } else if let Some(pw) = &self.pipewire {
+            // PipeWire path, for external consumers
+            let transform = frame.claim.transform().unwrap_or_default();
+            pw.queue_buffer(
+                node_id,
+                frame.data,
+                width,
+                height,
+                frame.stride,
+                frame.format_raw,
+                transform,
+                frame.presentation_time,
+            );
+            tracing::trace!(node_id, width, height, "Queued frame to PipeWire");
+        }
+    }
+
+    /// Emit the health event for a delivered frame.
+    fn report_frame(
+        &self,
+        node_id: u32,
+        capture_latency: Option<std::time::Duration>,
+        presentation_time: Option<std::time::Duration>,
+        frame_size_bytes: usize,
+        damage_region_count: u32,
+    ) {
+        if let Some(health_tx) = &self.health_tx {
+            let _ = health_tx.try_send(crate::health::PortalHealthEvent::FrameCaptured {
+                node_id,
+                capture_latency: capture_latency.unwrap_or(std::time::Duration::ZERO),
+                content_age: content_age(presentation_time),
+                frame_size_bytes,
+                frame_number: self.frame_count,
+                damage_region_count,
+            });
         }
     }
 

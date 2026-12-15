@@ -4,7 +4,10 @@
 //! event handling is consolidated here so backends don't need their own
 //! Wayland connections.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use wayland_client::{
     Connection, Dispatch, QueueHandle,
@@ -815,8 +818,15 @@ impl Dispatch<ZwlrScreencopyFrameV1, u32> for WaylandState {
                 state.screencopy.on_frame_flags(node_id, y_inverted);
             }
 
-            zwlr_screencopy_frame_v1::Event::Ready { .. } => {
-                state.screencopy.on_frame_ready(node_id, qh);
+            zwlr_screencopy_frame_v1::Event::Ready {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+            } => {
+                let presentation_time = protocol_time(tv_sec_hi, tv_sec_lo, tv_nsec);
+                state
+                    .screencopy
+                    .on_frame_ready(node_id, presentation_time, qh);
             }
 
             zwlr_screencopy_frame_v1::Event::Failed => {
@@ -956,6 +966,15 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, u32> for WaylandState {
     }
 }
 
+/// A protocol timestamp. All zeros, or out of range, is none: an out-of-range
+/// `tv_nsec` mustn't panic.
+fn protocol_time(tv_sec_hi: u32, tv_sec_lo: u32, tv_nsec: u32) -> Option<Duration> {
+    let seconds = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+    Duration::from_secs(seconds)
+        .checked_add(Duration::from_nanos(u64::from(tv_nsec)))
+        .filter(|time| !time.is_zero())
+}
+
 /// Dispatch for ext-image-copy-capture frame events.
 ///
 /// User data is the PipeWire node_id (`u32`) for routing.
@@ -997,8 +1016,16 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, u32> for WaylandState {
                     .ext_capture
                     .on_frame_damage(node_id, x, y, width, height);
             }
-            ext_image_copy_capture_frame_v1::Event::PresentationTime { .. } => {
-                tracing::trace!(node_id, "ext frame presentation time received");
+            ext_image_copy_capture_frame_v1::Event::PresentationTime {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+            } => {
+                if let Some(presentation_time) = protocol_time(tv_sec_hi, tv_sec_lo, tv_nsec) {
+                    state
+                        .ext_capture
+                        .on_frame_presentation_time(node_id, presentation_time);
+                }
             }
             ext_image_copy_capture_frame_v1::Event::Ready => {
                 state.ext_capture.on_frame_ready(node_id, qh);

@@ -84,6 +84,9 @@ pub enum PipeWireCommand {
         /// The transform the frame declares, written into the buffer's
         /// `SPA_META_VideoTransform`.
         transform: FrameTransform,
+        /// The frame's presentation time, written into the buffer's
+        /// `SPA_META_Header`.
+        presentation_time: Option<Duration>,
     },
     /// Get a restricted PipeWire connection fd for a client.
     OpenRemote {
@@ -330,11 +333,18 @@ impl PipeWireManager {
                         stride,
                         format,
                         transform,
+                        presentation_time,
                     } => {
                         if let Some(pw_stream) = streams.get_mut(&node_id) {
-                            if let Err(e) = pw_stream
-                                .queue_frame(&data, width, height, stride, format, transform)
-                            {
+                            if let Err(e) = pw_stream.queue_frame(
+                                &data,
+                                width,
+                                height,
+                                stride,
+                                format,
+                                transform,
+                                presentation_time,
+                            ) {
                                 tracing::warn!(
                                     node_id = node_id,
                                     error = %e,
@@ -465,6 +475,10 @@ impl PipeWireManager {
     /// `SPA_META_VideoTransform` as xdg-desktop-portal-wlr writes it. A frame
     /// that declares nothing is queued with `FrameTransform::Upright`, SPA's
     /// "none", since the meta has no value for unknown.
+    ///
+    /// `presentation_time` is the time the compositor gave for the frame (see
+    /// [`crate::RawFrame::presentation_time`]). It becomes the buffer's
+    /// `SPA_META_Header` timestamp, which is -1 when there is none.
     #[expect(
         clippy::too_many_arguments,
         reason = "one parameter per field of the QueueBuffer command it sends"
@@ -478,6 +492,7 @@ impl PipeWireManager {
         stride: u32,
         format: u32,
         transform: FrameTransform,
+        presentation_time: Option<Duration>,
     ) {
         let _ = self.command_tx.send(PipeWireCommand::QueueBuffer {
             node_id,
@@ -487,6 +502,7 @@ impl PipeWireManager {
             stride,
             format,
             transform,
+            presentation_time,
         });
     }
 

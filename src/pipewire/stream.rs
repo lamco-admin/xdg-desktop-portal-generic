@@ -8,6 +8,8 @@
 //! deliver a different in-memory byte order than what was captured at
 //! stream-creation time.
 
+use std::time::Duration;
+
 use lamco_frame_orientation::FrameTransform;
 use pipewire::{
     properties::properties,
@@ -42,6 +44,8 @@ pub struct PipeWireVideoStream {
     stream: StreamBox<'static>,
     /// The PipeWire node ID assigned to this stream.
     node_id: u32,
+    /// Frames queued so far, the next buffer's `SPA_META_Header` sequence.
+    sequence: u64,
 }
 
 impl PipeWireVideoStream {
@@ -91,9 +95,18 @@ impl PipeWireVideoStream {
         let format_pod_bytes = format_pod_bytes.ok_or_else(|| {
             PortalError::PipeWire("Failed to build SPA video format pod".to_string())
         })?;
-        let meta_pod_bytes = Self::build_video_transform_meta_pod().ok_or_else(|| {
+        let meta_pod_bytes = Self::build_meta_pod(
+            libspa::sys::SPA_META_VideoTransform,
+            std::mem::size_of::<libspa::sys::spa_meta_videotransform>(),
+        )
+        .ok_or_else(|| {
             PortalError::PipeWire("Failed to build SPA video transform meta pod".to_string())
         })?;
+        let header_pod_bytes = Self::build_meta_pod(
+            libspa::sys::SPA_META_Header,
+            std::mem::size_of::<libspa::sys::spa_meta_header>(),
+        )
+        .ok_or_else(|| PortalError::PipeWire("Failed to build SPA header meta pod".to_string()))?;
 
         // The connect() method expects &mut [&libspa::pod::Pod].
         // We cast our serialized bytes to a Pod reference.
@@ -122,19 +135,31 @@ impl PipeWireVideoStream {
         let meta_pod = unsafe {
             libspa::pod::Pod::from_raw(meta_pod_bytes.as_ptr().cast::<libspa::sys::spa_pod>())
         };
+        // SAFETY: as for the format pod above.
+        #[expect(
+            unsafe_code,
+            reason = "SPA pod pointer cast requires unsafe; alignment is validated by libspa serializer"
+        )]
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "SPA pod alignment is validated by libspa"
+        )]
+        let header_pod = unsafe {
+            libspa::pod::Pod::from_raw(header_pod_bytes.as_ptr().cast::<libspa::sys::spa_pod>())
+        };
 
         // Connect as an output (we produce frames).
         // MAP_BUFFERS: we want CPU-accessible buffers to copy screencopy data into.
         // ALLOC_BUFFERS: PipeWire allocates the buffer pool.
         // DRIVER: this stream drives the graph timing (it's a live source).
-        // The meta param gives every buffer a SPA_META_VideoTransform area for
-        // the frame's transform.
+        // The meta params give every buffer a SPA_META_VideoTransform area for
+        // the frame's transform and a SPA_META_Header one for its timestamp.
         stream
             .connect(
                 libspa::utils::Direction::Output,
                 None,
                 StreamFlags::MAP_BUFFERS | StreamFlags::ALLOC_BUFFERS | StreamFlags::DRIVER,
-                &mut [pod, meta_pod],
+                &mut [pod, meta_pod, header_pod],
             )
             .map_err(|e| PortalError::PipeWire(format!("Failed to connect stream: {e}")))?;
 
@@ -143,7 +168,11 @@ impl PipeWireVideoStream {
         // run main loop iterations and call refresh_node_id() to get the real ID.
         let node_id = stream.node_id();
 
-        Ok(Self { stream, node_id })
+        Ok(Self {
+            stream,
+            node_id,
+            sequence: 0,
+        })
     }
 
     /// Build a raw SPA video format POD.
@@ -226,16 +255,16 @@ impl PipeWireVideoStream {
         }
     }
 
-    /// Build the SPA meta param that gives each buffer a
-    /// `SPA_META_VideoTransform` area: an Object pod of
-    /// `SPA_TYPE_OBJECT_ParamMeta` with the meta type and its size.
-    fn build_video_transform_meta_pod() -> Option<Vec<u8>> {
+    /// Build the SPA meta param that gives each buffer an area of `meta_type`:
+    /// an Object pod of `SPA_TYPE_OBJECT_ParamMeta` with the meta type and its
+    /// size.
+    fn build_meta_pod(meta_type: u32, size: usize) -> Option<Vec<u8>> {
         use libspa::{
             pod::{self, Value, serialize::PodSerializer},
             utils::Id,
         };
 
-        let size = std::mem::size_of::<libspa::sys::spa_meta_videotransform>() as i32;
+        let size = i32::try_from(size).ok()?;
         let mut buffer = Vec::<u8>::with_capacity(128);
         let mut cursor = std::io::Cursor::new(&mut buffer);
 
@@ -248,7 +277,7 @@ impl PipeWireVideoStream {
                     pod::Property {
                         key: libspa::sys::SPA_PARAM_META_type,
                         flags: pod::PropertyFlags::empty(),
-                        value: Value::Id(Id(libspa::sys::SPA_META_VideoTransform)),
+                        value: Value::Id(Id(meta_type)),
                     },
                     pod::Property {
                         key: libspa::sys::SPA_PARAM_META_size,
@@ -262,7 +291,7 @@ impl PipeWireVideoStream {
         match result {
             Ok((_cursor, _)) => Some(buffer),
             Err(e) => {
-                tracing::error!("Failed to serialize video transform meta pod: {:?}", e);
+                tracing::error!("Failed to serialize meta pod: {:?}", e);
                 None
             }
         }
@@ -311,6 +340,10 @@ impl PipeWireVideoStream {
     /// `format` is the `wl_shm` format the compositor actually delivered, used
     /// to normalize the copied bytes to that declared order when they differ
     /// (e.g. `xbgr8888` on wlroots + virtio-gpu, which is RGBx in memory).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one parameter per field of the QueueBuffer command"
+    )]
     pub fn queue_frame(
         &mut self,
         data: &[u8],
@@ -319,6 +352,7 @@ impl PipeWireVideoStream {
         stride: u32,
         format: u32,
         transform: FrameTransform,
+        presentation_time: Option<Duration>,
     ) -> Result<(), PortalError> {
         // pipewire-rs's safe `Buffer` gives no way to write a buffer's
         // metadata, so the buffer is taken and handed back through the raw API.
@@ -336,7 +370,9 @@ impl PipeWireVideoStream {
             ));
         }
 
-        let filled = fill_buffer(pw_buffer, data, width, height, stride, format, transform);
+        let header = FrameMeta::new(transform, self.sequence, presentation_time);
+        self.sequence += 1;
+        let filled = fill_buffer(pw_buffer, data, width, height, stride, format, header);
 
         // SAFETY: `pw_buffer` was dequeued from this stream above and hasn't
         // been queued since.
@@ -357,9 +393,34 @@ impl PipeWireVideoStream {
     }
 }
 
+/// What a buffer's metadata says about its frame.
+#[derive(Clone, Copy)]
+struct FrameMeta {
+    /// The transform the frame declares.
+    transform: FrameTransform,
+    /// Counts the stream's frames.
+    sequence: u64,
+    /// The presentation time in nanoseconds, or -1 when unknown.
+    pts: i64,
+}
+
+impl FrameMeta {
+    fn new(transform: FrameTransform, sequence: u64, presentation_time: Option<Duration>) -> Self {
+        let pts = presentation_time
+            .and_then(|time| i64::try_from(time.as_nanos()).ok())
+            .unwrap_or(-1);
+        Self {
+            transform,
+            sequence,
+            pts,
+        }
+    }
+}
+
 /// Copy a frame into a dequeued buffer's first data block, set its chunk, and
-/// write `transform` into its `SPA_META_VideoTransform` when it has one: a
-/// consumer that didn't take the meta param gets buffers without it.
+/// write `transform` into its `SPA_META_VideoTransform` and `header` into its
+/// `SPA_META_Header` when it has them: a consumer that didn't take a meta param
+/// gets buffers without it.
 #[expect(
     unsafe_code,
     reason = "a dequeued buffer's data, chunk and metadata are reached through raw SPA pointers"
@@ -371,7 +432,7 @@ fn fill_buffer(
     height: u32,
     stride: u32,
     format: u32,
-    transform: FrameTransform,
+    header: FrameMeta,
 ) -> Result<(), PortalError> {
     // SAFETY: `pw_buffer` is non-null and dequeued, so the `spa_buffer` it
     // points at, with its data blocks, chunks and metadata, is valid and ours
@@ -426,8 +487,28 @@ fn fill_buffer(
         // SAFETY: as above, and SPA lays meta areas out at 8-byte alignment,
         // enough for the struct's one u32.
         unsafe {
-            (*meta.cast::<libspa::sys::spa_meta_videotransform>()).transform = transform.wl_code();
+            (*meta.cast::<libspa::sys::spa_meta_videotransform>()).transform =
+                header.transform.wl_code();
         }
+    }
+
+    let header_size = std::mem::size_of::<libspa::sys::spa_meta_header>();
+    // SAFETY: as for the transform meta above, with at least `header_size` bytes.
+    let meta = unsafe {
+        libspa::sys::spa_buffer_find_meta_data(
+            spa_buffer,
+            libspa::sys::SPA_META_Header,
+            header_size,
+        )
+    };
+    if !meta.is_null() {
+        // SAFETY: as above, and SPA's 8-byte alignment is what the struct needs.
+        let written = unsafe { &mut *meta.cast::<libspa::sys::spa_meta_header>() };
+        written.flags = 0;
+        written.offset = 0;
+        written.pts = header.pts;
+        written.dts_offset = 0;
+        written.seq = header.sequence;
     }
     Ok(())
 }

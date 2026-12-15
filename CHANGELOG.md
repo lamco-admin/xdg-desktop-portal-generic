@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Frames carry the compositor's presentation time**, from `ext-image-copy-capture`'s
+  `presentation_time` event or `wlr-screencopy`'s `ready`. It's each PipeWire buffer's
+  `SPA_META_Header` timestamp and each direct channel frame's `RawFrame::presentation_time`, and
+  `PortalHealthEvent::FrameCaptured` reports the time from it to arrival as `content_age`.
+
+### Changed
+
+- **Breaking:** `PipeWireManager::queue_buffer` takes the frame's presentation time, and
+  `PortalHealthEvent::FrameCaptured` and `RawFrame` each have a new field (`content_age` and
+  `presentation_time`).
+
 ### Fixed
 
 - **`capture_latency` is timed from each frame's own request.** With
