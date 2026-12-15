@@ -494,7 +494,7 @@ impl Marked {
         frame.height = HEIGHT;
         frame.stride = WIDTH * 4;
         frame.format_raw = XRGB8888;
-        frame.data = vec![mark; (WIDTH * HEIGHT * 4) as usize];
+        frame.data = vec![mark; (WIDTH * HEIGHT * 4) as usize].into();
         self.manager.queue_frame(frame);
     }
 
@@ -605,7 +605,7 @@ async fn a_frame_of_another_shape_reaches_a_consumer_as_it_is() {
     frame.stride = HEIGHT * 4;
     frame.format_raw = XBGR8888;
     // Red 10, green 20, blue 30.
-    frame.data = [10, 20, 30, 0].repeat((WIDTH * HEIGHT) as usize);
+    frame.data = [10, 20, 30, 0].repeat((WIDTH * HEIGHT) as usize).into();
     manager.queue_frame(frame);
 
     let consume_one = || {
@@ -695,7 +695,7 @@ async fn each_buffer_carries_its_frames_transform_and_presentation_time() {
         );
         let mut frame = RawFrame::default();
         frame.node_id = node_id;
-        frame.data.clone_from(&pixels);
+        frame.data = pixels.clone().into();
         frame.width = WIDTH;
         frame.height = HEIGHT;
         frame.stride = WIDTH * 4;
@@ -1078,7 +1078,7 @@ async fn live_compositor_writes_into_the_consumers_buffers() {
 }
 
 #[test]
-#[ignore = "needs a wlroots compositor"]
+#[ignore = "needs a wlroots compositor with a screen that keeps changing"]
 fn live_compositor_presentation_time_reaches_the_direct_channel() {
     let started = monotonic_nanos();
     let connection = WaylandConnection::connect().expect("compositor");
@@ -1118,4 +1118,78 @@ fn live_compositor_presentation_time_reaches_the_direct_channel() {
     let now = monotonic_nanos();
     assert!(times.iter().all(|&time| time > started && time < now));
     assert!(times.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+/// The direct channel's frames are the compositor's own memory until dropped:
+/// A consumer that keeps them gets copies, without capture stopping, and lent
+/// memory again once it lets go. The screen has to keep changing.
+#[test]
+#[ignore = "needs a wlroots compositor"]
+fn live_compositor_lends_the_direct_channel_its_frames() {
+    let connection = WaylandConnection::connect().expect("compositor");
+    let (frame_tx, frames) = mpsc::channel();
+    let (stop, shared, capture_tx, event_loop) = connection
+        .spawn_event_loop_with_frame_channel(Arc::new(PipeWireManager::detached()), Some(frame_tx));
+    let output = shared
+        .lock()
+        .expect("state")
+        .sources
+        .first()
+        .cloned()
+        .expect("an output");
+    capture_tx
+        .send(CaptureCommand::StartCapture {
+            output_global_name: output.id,
+            node_id: 9002,
+            width: output.width,
+            height: output.height,
+            cursor_mode: CursorMode::Hidden,
+        })
+        .expect("start capture");
+    let next = || {
+        frames
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a frame")
+    };
+
+    // Dropped as they come: Lent, and the same buffers again and again.
+    let mut places = std::collections::HashSet::new();
+    for _ in 0..30 {
+        let frame = next();
+        assert!(frame.data.is_lent(), "a copy while nothing was held");
+        assert_eq!(frame.data.len(), (frame.stride * frame.height) as usize);
+        places.insert(frame.data.as_ptr() as usize);
+    }
+    assert!(places.len() <= 4, "{} buffers for 30 frames", places.len());
+
+    // Kept: The frames go on, as copies once the buffers are all held, and a
+    // kept frame stays as it was.
+    let held: Vec<RawFrame> = (0..12).map(|_| next()).collect();
+    let lent = held.iter().filter(|frame| frame.data.is_lent()).count();
+    let copies: Vec<u8> = held[0].data.to_vec();
+    println!("{lent} of {} kept frames lent", held.len());
+    assert!((1..=4).contains(&lent), "{lent} lent");
+    assert!(held[0].data[..] == copies[..], "a held frame changed");
+    drop(held);
+
+    // Let go: Lent again, after the frames already on their way.
+    for _ in 0..8 {
+        next();
+    }
+    let mut frame = next();
+    assert!(frame.data.is_lent());
+    // A consumer may write its frame, as one that swaps red and blue does.
+    let first = frame.data[0];
+    frame.data[0] = !first;
+    let written = frame.data.as_ptr() as usize;
+    drop(frame);
+    // The compositor writes the whole of that buffer again.
+    let again = std::iter::repeat_with(next)
+        .take(12)
+        .find(|frame| frame.data.as_ptr() as usize == written)
+        .expect("that buffer again");
+    assert_eq!(again.data[0], first, "the consumer's writing left behind");
+
+    stop.store(true, Ordering::SeqCst);
+    event_loop.join().expect("event loop");
 }

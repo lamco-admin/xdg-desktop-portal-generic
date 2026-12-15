@@ -32,7 +32,11 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 
-use super::{dispatch::WaylandState, lent::LentBuffers};
+use super::{
+    dispatch::WaylandState,
+    frame_data::{DirectPool, FrameData},
+    lent::LentBuffers,
+};
 use crate::{
     pipewire::{Lend, PipeWireManager},
     types::{CursorMode, DamageRect},
@@ -189,21 +193,15 @@ impl ShmFrameBuffer {
     ///
     /// Called after the frame `ready` event. Returns a copy of the pixel data.
     pub fn read_pixels(&self) -> Vec<u8> {
-        let mut data = vec![0u8; self.mmap_size];
         // SAFETY: mmap_ptr is valid and points to mmap_size bytes of readable memory.
         // The compositor has finished writing (we only call this after `ready`).
         #[expect(
             unsafe_code,
             reason = "reading from validated mmap pointer after compositor ready event"
         )]
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.mmap_ptr as *const u8,
-                data.as_mut_ptr(),
-                self.mmap_size,
-            );
-        }
-        data
+        let pixels =
+            unsafe { std::slice::from_raw_parts(self.mmap_ptr as *const u8, self.mmap_size) };
+        pixels.to_vec()
     }
 }
 
@@ -232,7 +230,7 @@ static SCREENSHOT_ID_COUNTER: std::sync::atomic::AtomicU32 =
 
 /// A finished frame, as the ready handler delivers it.
 struct Finished {
-    data: Vec<u8>,
+    data: FrameData,
     width: u32,
     height: u32,
     stride: u32,
@@ -240,7 +238,10 @@ struct Finished {
     is_screenshot: bool,
     damage_regions: Vec<DamageRect>,
     claim: OrientationClaim,
+    /// The stream buffer to queue, when the frame went into one.
     borrowed: Option<u64>,
+    /// Whether the frame went straight into a buffer its consumer reads.
+    in_place: bool,
 }
 
 /// State for one active screen capture (output → PipeWire stream).
@@ -284,6 +285,8 @@ pub struct ActiveCapture {
     idle: bool,
     /// The stream buffers the compositor copies into.
     lent: LentBuffers,
+    /// The buffers lent to the direct channel.
+    direct: DirectPool,
     /// The stream buffer the pending frame is copied into.
     borrowed: Option<u64>,
     /// The pending frame waits for the consumer to give a buffer back.
@@ -400,7 +403,7 @@ pub struct RawFrame {
     pub node_id: u32,
     /// Pixel data, in whatever channel order `format_raw` describes -- not
     /// necessarily BGRx. See [`crate::types::wl_shm_format_needs_rb_swap`].
-    pub data: Vec<u8>,
+    pub data: FrameData,
     /// Width in pixels.
     pub width: u32,
     /// Height in pixels.
@@ -464,7 +467,7 @@ impl Default for RawFrame {
     fn default() -> Self {
         Self {
             node_id: 0,
-            data: Vec::new(),
+            data: FrameData::default(),
             width: 0,
             height: 0,
             stride: 0,
@@ -609,6 +612,7 @@ impl ScreencopyState {
             failures: 0,
             idle: false,
             lent: LentBuffers::default(),
+            direct: DirectPool::default(),
             borrowed: None,
             awaiting_buffer: false,
             stream_generation: None,
@@ -728,6 +732,7 @@ impl ScreencopyState {
             failures: 0,
             idle: false,
             lent: LentBuffers::default(),
+            direct: DirectPool::default(),
             borrowed: None,
             awaiting_buffer: false,
             stream_generation: None,
@@ -925,28 +930,34 @@ impl ScreencopyState {
         tracing::trace!(node_id, with_damage, "Sent frame copy to compositor");
     }
 
-    /// Where the pending frame goes. Screenshots and the direct channel take
-    /// theirs from memory of our own.
-    fn lend(&self, node_id: u32) -> Lend {
-        let (Some(pipewire), None) = (&self.pipewire, &self.frame_tx) else {
+    /// Where the pending frame goes: A buffer its consumer reads, of the direct
+    /// channel's pool or of the `PipeWire` stream. Screenshots take memory of
+    /// capture's own.
+    fn lend(&mut self, node_id: u32) -> Lend {
+        let Some(capture) = self.captures.get_mut(&node_id) else {
             return Lend::Copy;
         };
-        let Some(format) = self
-            .captures
-            .get(&node_id)
-            .filter(|c| c.screenshot_reply.is_none())
-            .and_then(|c| c.shm_buffer.as_ref())
+        let Some(format) = capture
+            .shm_buffer
+            .as_ref()
+            .filter(|_| capture.screenshot_reply.is_none())
             .map(|buf| buf.format)
         else {
             return Lend::Copy;
         };
-        pipewire.lend(
-            node_id,
-            format.width,
-            format.height,
-            format.stride,
-            format.format_raw,
-        )
+        if self.frame_tx.is_some() {
+            let lent = &mut capture.lent;
+            return capture.direct.lend(&format, |id| lent.spoiled(id));
+        }
+        self.pipewire.as_ref().map_or(Lend::Copy, |pipewire| {
+            pipewire.lend(
+                node_id,
+                format.width,
+                format.height,
+                format.stride,
+                format.format_raw,
+            )
+        })
     }
 
     /// Drop the pending frame and hand back the buffer it was to fill.
@@ -960,7 +971,9 @@ impl ScreencopyState {
         }
         if let Some(id) = capture.borrowed.take() {
             capture.lent.spoiled(id);
-            if let Some(pipewire) = &self.pipewire {
+            if self.frame_tx.is_some() {
+                capture.direct.give_back(id);
+            } else if let Some(pipewire) = &self.pipewire {
                 pipewire.give_back(node_id, id);
             }
         }
@@ -1036,11 +1049,13 @@ impl ScreencopyState {
             return None;
         };
 
-        // A lent buffer goes to the consumer as the compositor wrote it.
-        let data = if borrowed.is_none() {
-            buf.read_pixels()
-        } else {
-            Vec::new()
+        // A lent buffer goes to the consumer as the compositor wrote it: The
+        // direct channel's is the frame itself, the stream's is queued.
+        let in_place = borrowed.is_some();
+        let (data, borrowed) = match borrowed {
+            Some(id) if self.frame_tx.is_some() => (capture.direct.frame(id), None),
+            Some(id) => (FrameData::default(), Some(id)),
+            None => (buf.read_pixels().into(), None),
         };
         Some(Finished {
             data,
@@ -1052,6 +1067,7 @@ impl ScreencopyState {
             damage_regions,
             claim,
             borrowed,
+            in_place,
         })
     }
 
@@ -1094,6 +1110,7 @@ impl ScreencopyState {
             damage_regions,
             claim,
             borrowed,
+            in_place,
         }) = self.finish_frame(node_id)
         else {
             return;
@@ -1104,7 +1121,7 @@ impl ScreencopyState {
             if let Some(mut capture) = self.captures.remove(&node_id) {
                 if let Some(reply) = capture.screenshot_reply.take() {
                     let _ = reply.send(Ok(ScreenshotData {
-                        data,
+                        data: data.into_vec(),
                         width,
                         height,
                         stride,
@@ -1141,7 +1158,7 @@ impl ScreencopyState {
                 presentation_time,
                 (width * height * 4) as usize, // RGBA
                 damage_region_count,
-                borrowed.is_some(),
+                in_place,
             );
 
             self.request_next_frame(node_id, qh);
@@ -1523,6 +1540,7 @@ mod tests {
             failures: 0,
             idle: false,
             lent: LentBuffers::default(),
+            direct: DirectPool::default(),
             borrowed: None,
             awaiting_buffer: false,
             stream_generation: None,

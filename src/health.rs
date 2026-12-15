@@ -41,8 +41,8 @@ pub enum PortalHealthEvent {
         frame_number: u64,
         /// Number of damage regions in this frame.
         damage_region_count: u32,
-        /// The compositor wrote the frame straight into the buffer the
-        /// stream's consumer reads, so nothing was copied on the way.
+        /// The compositor wrote the frame straight into the buffer its
+        /// consumer reads, so nothing was copied on the way.
         in_place: bool,
     },
 

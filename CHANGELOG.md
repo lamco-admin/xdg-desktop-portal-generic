@@ -26,11 +26,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The direct channel's frames are the compositor's own memory.** Capture lends its consumer up
+  to four shared-memory buffers per output, and dropping a frame gives its buffer back; a consumer
+  that keeps them gets copies, so capture never stops. `RawFrame::data` is a `FrameData`
+  (breaking): It reads and writes as a byte slice, and `into_vec` copies it out. Copies no longer
+  zero their memory first.
+
 - **The compositor writes frames straight into the buffers a `PipeWire` consumer reads.** The
   stream allocates them as memfds and lends them to capture, so no frame is copied on the way to
   the consumer; before, each was copied twice. Each lent buffer is told the damage it lacks. A
-  consumer that holds every buffer delays the next capture. Frames are still copied for the direct
-  channel, a consumer on `BGRx` where the compositor writes red first (one that prefers `BGRx`, or that
+  consumer that holds every buffer delays the next capture. Frames are still copied for a
+  consumer on `BGRx` where the compositor writes red first (one that prefers `BGRx`, or that
   connected before the first frame), and screenshots.
   `PortalHealthEvent::FrameCaptured` has a new `in_place` field (breaking).
 

@@ -16,6 +16,7 @@
 pub mod cursor;
 pub mod dispatch;
 pub mod ext_capture;
+pub mod frame_data;
 pub mod globals;
 pub mod input_capture;
 mod lent;

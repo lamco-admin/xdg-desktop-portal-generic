@@ -35,9 +35,9 @@ unsafe impl Sync for Mapping {}
 
 impl Mapping {
     /// New zeroed memory of `size` bytes.
-    pub(super) fn new(size: usize) -> Result<Self, PortalError> {
+    pub(crate) fn new(size: usize) -> Result<Self, PortalError> {
         let fail = |what: &str, e: std::io::Error| {
-            PortalError::PipeWire(format!("Failed to {what} a stream buffer: {e}"))
+            PortalError::PipeWire(format!("Failed to {what} a frame buffer: {e}"))
         };
         let fd = memfd_create(c"xdp-stream", MFdFlags::MFD_CLOEXEC)
             .map_err(|e| fail("create", e.into()))?;
@@ -72,7 +72,7 @@ impl Mapping {
         self.fd.as_fd()
     }
 
-    pub(super) fn data(&self) -> *mut u8 {
+    pub(crate) fn data(&self) -> *mut u8 {
         self.data
     }
 

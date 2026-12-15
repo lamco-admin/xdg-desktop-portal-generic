@@ -109,6 +109,7 @@ pub use types::{
 pub use wayland::{
     TransientOutputConfig, TransientOutputResult, TransientOutputState,
     cursor::{CursorImage, FrameCursor},
+    frame_data::FrameData,
     globals::AvailableProtocols as WaylandProtocols,
     screencopy::RawFrame,
 };

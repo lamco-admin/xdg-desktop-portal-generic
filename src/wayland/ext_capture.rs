@@ -54,6 +54,7 @@ use wayland_protocols::ext::{
 use super::{
     cursor::{CursorCapture, CursorImageKey, CursorSessionKey, FrameCursor},
     dispatch::WaylandState,
+    frame_data::{DirectPool, FrameData},
     lent::LentBuffers,
     pacing::{self, Schedule},
     screencopy::{BufferFormatInfo, ShmFrameBuffer, content_age},
@@ -132,7 +133,7 @@ impl BufferConstraints {
 
 /// A finished frame, as the ready handler delivers it.
 struct Finished {
-    data: Vec<u8>,
+    data: FrameData,
     width: u32,
     height: u32,
     stride: u32,
@@ -140,7 +141,10 @@ struct Finished {
     is_screenshot: bool,
     damage_regions: Vec<DamageRect>,
     claim: OrientationClaim,
+    /// The stream buffer to queue, when the frame went into one.
     borrowed: Option<u64>,
+    /// Whether the frame went straight into a buffer its consumer reads.
+    in_place: bool,
 }
 
 /// State for one active ext-image-copy-capture session.
@@ -175,6 +179,8 @@ pub struct ActiveExtCapture {
     idle: bool,
     /// The stream buffers the compositor writes into.
     lent: LentBuffers,
+    /// The buffers lent to the direct channel.
+    direct: DirectPool,
     /// The stream buffer the pending frame goes into.
     borrowed: Option<u64>,
     /// The next frame waits for the consumer to give a buffer back.
@@ -395,6 +401,7 @@ impl ExtCaptureState {
             stopped: false,
             idle: false,
             lent: LentBuffers::default(),
+            direct: DirectPool::default(),
             borrowed: None,
             awaiting_buffer: false,
             stream_generation: None,
@@ -752,6 +759,7 @@ impl ExtCaptureState {
             stopped: false,
             idle: false,
             lent: LentBuffers::default(),
+            direct: DirectPool::default(),
             borrowed: None,
             awaiting_buffer: false,
             stream_generation: None,
@@ -961,12 +969,19 @@ impl ExtCaptureState {
             return None;
         };
 
-        // A lent buffer goes to the consumer as the compositor wrote it.
-        let data = if borrowed.is_none() {
-            buf.capture_finished();
-            buf.read_pixels()
-        } else {
-            Vec::new()
+        // A lent buffer goes to the consumer as the compositor wrote it: The
+        // direct channel's is the frame itself, the stream's is queued.
+        let in_place = borrowed.is_some();
+        let (data, borrowed) = match borrowed {
+            Some(id) if self.frame_tx.is_some() => (capture.direct.frame(id), None),
+            Some(id) => (FrameData::default(), Some(id)),
+            None => (
+                {
+                    buf.capture_finished();
+                    buf.read_pixels().into()
+                },
+                None,
+            ),
         };
         let damage_regions = std::mem::take(&mut capture.pending_damage);
         capture.lent.captured(borrowed, &damage_regions);
@@ -980,6 +995,7 @@ impl ExtCaptureState {
             damage_regions,
             claim: std::mem::replace(&mut capture.pending_claim, OrientationClaim::Unknown),
             borrowed,
+            in_place,
         })
     }
 
@@ -1014,6 +1030,7 @@ impl ExtCaptureState {
             damage_regions,
             claim,
             borrowed,
+            in_place,
         }) = self.finish_frame(node_id)
         else {
             return;
@@ -1024,7 +1041,7 @@ impl ExtCaptureState {
             if let Some(mut capture) = self.captures.remove(&node_id) {
                 if let Some(reply) = capture.screenshot_reply.take() {
                     let _ = reply.send(Ok(ScreenshotData {
-                        data,
+                        data: data.into_vec(),
                         width,
                         height,
                         stride,
@@ -1077,7 +1094,7 @@ impl ExtCaptureState {
                 presentation_time,
                 (width * height * 4) as usize,
                 damage_region_count,
-                borrowed.is_some(),
+                in_place,
             );
 
             self.request_next_frame(node_id, qh);
@@ -1352,28 +1369,34 @@ impl ExtCaptureState {
         capture.schedule.issued(Instant::now(), interval);
     }
 
-    /// Where the next frame goes. Screenshots and the direct channel take
-    /// theirs from memory of our own.
-    fn lend(&self, node_id: u32) -> Lend {
-        let (Some(pipewire), None) = (&self.pipewire, &self.frame_tx) else {
+    /// Where the next frame goes: A buffer its consumer reads, of the direct
+    /// channel's pool or of the `PipeWire` stream. Screenshots take memory of
+    /// capture's own.
+    fn lend(&mut self, node_id: u32) -> Lend {
+        let Some(capture) = self.captures.get_mut(&node_id) else {
             return Lend::Copy;
         };
-        let Some(format) = self
-            .captures
-            .get(&node_id)
-            .filter(|c| c.screenshot_reply.is_none())
-            .and_then(|c| c.shm_buffer.as_ref())
+        let Some(format) = capture
+            .shm_buffer
+            .as_ref()
+            .filter(|_| capture.screenshot_reply.is_none())
             .map(|buf| buf.format)
         else {
             return Lend::Copy;
         };
-        pipewire.lend(
-            node_id,
-            format.width,
-            format.height,
-            format.stride,
-            format.format_raw,
-        )
+        if self.frame_tx.is_some() {
+            let lent = &mut capture.lent;
+            return capture.direct.lend(&format, |id| lent.spoiled(id));
+        }
+        self.pipewire.as_ref().map_or(Lend::Copy, |pipewire| {
+            pipewire.lend(
+                node_id,
+                format.width,
+                format.height,
+                format.stride,
+                format.format_raw,
+            )
+        })
     }
 
     /// Drop the pending frame and hand back the buffer it was to fill.
@@ -1386,7 +1409,9 @@ impl ExtCaptureState {
         }
         if let Some(id) = capture.borrowed.take() {
             capture.lent.spoiled(id);
-            if let Some(pipewire) = &self.pipewire {
+            if self.frame_tx.is_some() {
+                capture.direct.give_back(id);
+            } else if let Some(pipewire) = &self.pipewire {
                 pipewire.give_back(node_id, id);
             }
         }
@@ -1467,6 +1492,7 @@ mod tests {
             stopped: false,
             idle: false,
             lent: LentBuffers::default(),
+            direct: DirectPool::default(),
             borrowed: None,
             awaiting_buffer: false,
             stream_generation: None,
