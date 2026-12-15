@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The `Metadata` cursor mode**, with `ext-image-copy-capture-v1` cursor sessions: The pointer's
   position, hotspot and image go beside each PipeWire buffer as `SPA_META_Cursor` and with each
   direct channel frame as `RawFrame::cursor`, and pointer changes on a still screen arrive as
-  cursor-only updates. It was advertised before and never sent.
+  cursor-only updates. It was advertised before and never sent. It isn't offered on Hyprland, whose
+  cursor capture draws theme cursors transparent.
 
 - **Frames carry the compositor's presentation time**, from `ext-image-copy-capture`'s
   `presentation_time` event or `wlr-screencopy`'s `ready`. It's each PipeWire buffer's

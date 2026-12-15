@@ -42,7 +42,8 @@ automatically with ext- protocols preferred over wlr- equivalents.
 | Metadata (`SPA_META_Cursor`) | Yes, with cursor capture sessions | No |
 
 Metadata mode needs the compositor to draw the pointer on a hardware cursor
-plane (wlroots), and a capture in Embedded mode on the same output makes it use a
+plane (wlroots), isn't offered on Hyprland (its cursor capture draws theme
+cursors transparent), and a capture in Embedded mode on the same output makes it use a
 software one. A pointer move on a still screen arrives as a corrupted, zero-size
 buffer that carries only the cursor, as Mutter sends it.
 

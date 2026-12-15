@@ -182,7 +182,8 @@ pub fn create_capture_backend(
             }
             Ok(Box::new(
                 ExtCaptureBackend::new(sources, pipewire, capture_tx)
-                    .with_transient_output(protocols.ext_transient_output),
+                    .with_transient_output(protocols.ext_transient_output)
+                    .with_cursor_capture(protocols.cursor_capture),
             ))
         }
         Ok(CaptureProtocol::WlrScreencopy) => {

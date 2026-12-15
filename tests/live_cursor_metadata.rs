@@ -8,7 +8,8 @@
 //! gives the output's `wl_output` transform, when it has one:
 //! `cargo test --test live_cursor_metadata -- --ignored --nocapture`.
 //! With `CURSOR_LATE_POINTER` set, the pointer appears after capture starts and
-//! is removed at the end, which the stream reports as no pointer.
+//! is removed at the end, which the stream reports as no pointer. That holds
+//! only where the virtual pointer is the seat's only one.
 #![expect(
     clippy::expect_used,
     reason = "integration tests run as a separate crate where the library's cfg(test) allowance does not apply; expect is acceptable in test setup"
@@ -286,6 +287,7 @@ async fn a_metadata_stream_carries_the_pointer() {
     let early = (!late).then(Pointer::create);
 
     let connection = WaylandConnection::connect().expect("compositor");
+    let capable = connection.available_protocols().cursor_capture;
     let manager = Arc::new(PipeWireManager::start().expect("PipeWire manager"));
     let (stop, shared, capture_tx, event_loop) =
         connection.spawn_event_loop_with_frame_channel(Arc::clone(&manager), None);
@@ -345,7 +347,15 @@ async fn a_metadata_stream_carries_the_pointer() {
     consumer.join().expect("consumer thread");
 
     let buffers: Vec<Seen> = seen.try_iter().collect();
-    check(&buffers, moves, late);
+    if capable {
+        check(&buffers, moves, late);
+    } else {
+        println!("no cursor capture here: {} buffers", buffers.len());
+        assert!(
+            buffers.iter().all(|b| b.id == 0 && b.image.is_none()),
+            "a pointer from a compositor that can't capture one"
+        );
+    }
 }
 
 /// The stream followed every move, sent the image and updated a still picture.

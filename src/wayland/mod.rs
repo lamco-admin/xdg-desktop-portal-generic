@@ -592,12 +592,14 @@ impl WaylandConnection {
         // in principle advertise a different version, and binding needs both.
         let mut outputs_to_bind: Vec<(u32, u32)> = Vec::new();
 
+        let mut hyprland = false;
         contents.with_list(|global_list| {
             for global in global_list {
                 match global.interface.as_str() {
                     "wl_output" => {
                         outputs_to_bind.push((global.name, global.version));
                     }
+                    name if name.starts_with("hyprland_") => hyprland = true,
                     "ext_image_copy_capture_manager_v1" => {
                         protocols.ext_image_copy_capture = true;
                         tracing::debug!("Found ext_image_copy_capture_manager_v1");
@@ -623,6 +625,8 @@ impl WaylandConnection {
         });
 
         protocols.output_count = outputs_to_bind.len() as u32;
+        protocols.cursor_capture = protocols.ext_image_copy_capture && !hyprland;
+        state.ext_capture.cursor_capture = protocols.cursor_capture;
 
         // Bind each wl_output global individually by its registry name.
         //

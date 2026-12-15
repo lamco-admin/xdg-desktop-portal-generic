@@ -25,6 +25,8 @@ use crate::{
 /// currently falls through to PipeWire stream creation only. Once
 /// ext-image-copy-capture Dispatch impls are added, this will start real capture.
 pub struct ExtCaptureBackend {
+    /// Whether the `Metadata` cursor mode is offered.
+    cursor_capture: bool,
     /// Known sources from wl_output globals.
     sources: Vec<SourceInfo>,
     /// Active streams by stream ID (PipeWire node ID).
@@ -47,6 +49,7 @@ impl ExtCaptureBackend {
         capture_tx: mpsc::Sender<CaptureCommand>,
     ) -> Self {
         Self {
+            cursor_capture: true,
             sources,
             active_streams: HashMap::new(),
             pipewire,
@@ -60,6 +63,14 @@ impl ExtCaptureBackend {
     #[must_use]
     pub fn with_transient_output(mut self, enabled: bool) -> Self {
         self.ext_transient_output = enabled;
+        self
+    }
+
+    /// Whether the compositor can capture the pointer, which offers the
+    /// `Metadata` cursor mode. On by default.
+    #[must_use]
+    pub fn with_cursor_capture(mut self, enabled: bool) -> Self {
+        self.cursor_capture = enabled;
         self
     }
 }
@@ -239,10 +250,12 @@ impl CaptureBackend for ExtCaptureBackend {
     }
 
     fn available_cursor_modes(&self) -> u32 {
-        // ext-image-copy-capture supports all cursor modes
-        CursorMode::Hidden.to_bits()
-            | CursorMode::Embedded.to_bits()
-            | CursorMode::Metadata.to_bits()
+        let painted = CursorMode::Hidden.to_bits() | CursorMode::Embedded.to_bits();
+        if self.cursor_capture {
+            painted | CursorMode::Metadata.to_bits()
+        } else {
+            painted
+        }
     }
 
     fn update_sources(&mut self, sources: Vec<SourceInfo>) {

@@ -220,6 +220,9 @@ pub struct ExtCaptureState {
     pub captures: HashMap<u32, ActiveExtCapture>,
     /// The seat's pointer, which cursor sessions capture.
     pointer: Option<WlPointer>,
+    /// Whether the compositor captures the pointer usably, see
+    /// [`super::globals::AvailableProtocols::cursor_capture`].
+    pub cursor_capture: bool,
     /// Reference to the PipeWire manager for sending frame data.
     pub pipewire: Option<Arc<PipeWireManager>>,
     /// Direct frame channel for in-process consumers (bypasses PipeWire).
@@ -454,7 +457,9 @@ impl ExtCaptureState {
 
     /// Start a stream's cursor session, if it wants one and a pointer exists.
     fn attach_cursor(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
-        let (Some(manager), Some(pointer)) = (&self.manager, &self.pointer) else {
+        let (true, Some(manager), Some(pointer)) =
+            (self.cursor_capture, &self.manager, &self.pointer)
+        else {
             return;
         };
         let Some(capture) = self.captures.get_mut(&node_id) else {

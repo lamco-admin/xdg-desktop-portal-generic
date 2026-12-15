@@ -13,6 +13,11 @@ pub struct AvailableProtocols {
     // === Screen Capture ===
     /// ext-image-copy-capture-v1 (preferred, staging standard).
     pub ext_image_copy_capture: bool,
+    /// The pointer can be captured with `ext-image-copy-capture` cursor
+    /// sessions, for the `Metadata` cursor mode. Not on Hyprland (0.57.2 and
+    /// main, read 2026-12): Its cursor session draws a theme cursor, which has
+    /// no client surface, as a transparent image.
+    pub cursor_capture: bool,
     /// wlr-screencopy-unstable-v1 (fallback).
     pub wlr_screencopy: bool,
     /// ext-transient-output-v1 (virtual outputs, wayland-protocols MR !546).
