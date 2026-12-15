@@ -11,7 +11,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -39,10 +39,35 @@ pub struct StreamConfig {
     pub width: u32,
     /// Video height in pixels.
     pub height: u32,
-    /// Target framerate.
+    /// The highest frame rate offered, usually the output's refresh rate. The
+    /// consumer negotiates at or below it, and capture is paced to the result.
     pub framerate: u32,
     /// Whether buffers carry the pointer as `SPA_META_Cursor`.
     pub cursor_metadata: bool,
+}
+
+/// What a stream's listener writes to.
+struct ListenerData {
+    resend_cursor: Arc<AtomicBool>,
+    frame_interval: Arc<AtomicU64>,
+    /// The interval of the offered rate, which applies until a consumer
+    /// negotiates one.
+    offered_interval: u64,
+}
+
+/// The time between frames at `num`/`denom` frames a second, in nanoseconds.
+/// A rate of zero says nothing.
+fn interval_nanos(num: u32, denom: u32) -> Option<u64> {
+    (num > 0 && denom > 0).then(|| 1_000_000_000 * u64::from(denom) / u64::from(num))
+}
+
+/// The time between frames a negotiated format allows: Its `maxFramerate`, or
+/// its `framerate` where that's all it fixes.
+fn negotiated_interval(format: &libspa::pod::Pod) -> Option<u64> {
+    let mut info = libspa::param::video::VideoInfoRaw::new();
+    info.parse(format).ok()?;
+    let (max, rate) = (info.max_framerate(), info.framerate());
+    interval_nanos(max.num, max.denom).or_else(|| interval_nanos(rate.num, rate.denom))
 }
 
 /// A PipeWire video source stream.
@@ -51,14 +76,16 @@ pub struct StreamConfig {
 /// (like the xdg-desktop-portal frontend) connect to this node to receive
 /// screen capture frames.
 pub struct PipeWireVideoStream {
-    /// Notes when the stream starts streaming. Declared before the stream, so
-    /// it's dropped first.
-    _listener: pipewire::stream::StreamListener<Arc<AtomicBool>>,
+    /// Notes when the stream starts streaming and what it negotiates. Declared
+    /// before the stream, so it's dropped first.
+    _listener: pipewire::stream::StreamListener<ListenerData>,
     /// Set when the stream starts streaming: A new consumer has no cursor
     /// image, so the next buffer carries it again.
     resend_cursor: Arc<AtomicBool>,
     /// The serial of the cursor image the consumer was last sent.
     cursor_sent: Option<u64>,
+    /// The time between frames the consumer negotiated, in nanoseconds.
+    frame_interval: Arc<AtomicU64>,
     /// The underlying PipeWire stream.
     // SAFETY: StreamBox borrows from CoreBox, but we ensure streams are destroyed
     // before the core in run_thread() cleanup. The 'static is a lifetime erasure
@@ -118,12 +145,29 @@ impl PipeWireVideoStream {
             PortalError::PipeWire("Failed to build SPA video format pod".to_string())
         })?;
         let resend_cursor = Arc::new(AtomicBool::new(false));
+        let offered_interval = interval_nanos(config.framerate.max(1), 1).unwrap_or(0);
+        let frame_interval = Arc::new(AtomicU64::new(offered_interval));
         let listener = stream
-            .add_local_listener_with_user_data(Arc::clone(&resend_cursor))
-            .state_changed(|_stream, resend, _old, new| {
+            .add_local_listener_with_user_data(ListenerData {
+                resend_cursor: Arc::clone(&resend_cursor),
+                frame_interval: Arc::clone(&frame_interval),
+                offered_interval,
+            })
+            .state_changed(|_stream, data, _old, new| {
                 if matches!(new, pipewire::stream::StreamState::Streaming) {
-                    resend.store(true, Ordering::Relaxed);
+                    data.resend_cursor.store(true, Ordering::Relaxed);
                 }
+            })
+            .param_changed(|_stream, data, id, param| {
+                if id != libspa::sys::SPA_PARAM_Format {
+                    return;
+                }
+                // No format means the consumer left.
+                let interval = param
+                    .and_then(negotiated_interval)
+                    .unwrap_or(data.offered_interval);
+                data.frame_interval.store(interval, Ordering::Relaxed);
+                tracing::debug!(interval_ns = interval, "Stream frame interval");
             })
             .register()
             .map_err(|e| PortalError::PipeWire(format!("Failed to listen to stream: {e}")))?;
@@ -178,6 +222,7 @@ impl PipeWireVideoStream {
             _listener: listener,
             resend_cursor,
             cursor_sent: None,
+            frame_interval,
             stream,
             node_id,
             sequence: 0,
@@ -191,7 +236,8 @@ impl PipeWireVideoStream {
     /// - mediaSubtype = raw
     /// - format = BGRx
     /// - size = width x height
-    /// - framerate = num/1
+    /// - framerate = 0/1, so a variable rate
+    /// - maxFramerate = 1/1 to num/1, num/1 by default
     fn build_video_format_pod(width: u32, height: u32, framerate: u32) -> Option<Vec<u8>> {
         use libspa::{
             pod::{self, Value, serialize::PodSerializer},
@@ -213,6 +259,11 @@ impl PipeWireVideoStream {
         let spa_media_subtype_raw = libspa::sys::SPA_MEDIA_SUBTYPE_raw;
         // SPA video format BGRx
         let spa_video_format_bgrx = libspa::sys::SPA_VIDEO_FORMAT_BGRx;
+
+        let max_framerate = libspa::utils::Fraction {
+            num: framerate.max(1),
+            denom: 1,
+        };
 
         let mut buffer = Vec::<u8>::with_capacity(1024);
         let mut cursor = std::io::Cursor::new(&mut buffer);
@@ -246,10 +297,19 @@ impl PipeWireVideoStream {
                     pod::Property {
                         key: spa_format_video_framerate,
                         flags: pod::PropertyFlags::empty(),
-                        value: Value::Fraction(libspa::utils::Fraction {
-                            num: framerate,
-                            denom: 1,
-                        }),
+                        value: Value::Fraction(libspa::utils::Fraction { num: 0, denom: 1 }),
+                    },
+                    pod::Property {
+                        key: libspa::sys::SPA_FORMAT_VIDEO_maxFramerate,
+                        flags: pod::PropertyFlags::empty(),
+                        value: Value::Choice(pod::ChoiceValue::Fraction(libspa::utils::Choice(
+                            libspa::utils::ChoiceFlags::empty(),
+                            libspa::utils::ChoiceEnum::Range {
+                                default: max_framerate,
+                                min: libspa::utils::Fraction { num: 1, denom: 1 },
+                                max: max_framerate,
+                            },
+                        ))),
                     },
                 ],
             }),
@@ -350,6 +410,12 @@ impl PipeWireVideoStream {
                 None
             }
         }
+    }
+
+    /// The time between frames the consumer negotiated, in nanoseconds, kept
+    /// current as it renegotiates.
+    pub(super) fn frame_interval_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.frame_interval)
     }
 
     /// Get the PipeWire node ID for this stream.
@@ -730,6 +796,61 @@ mod tests {
         };
         assert_eq!(config.width, 1920);
         assert_eq!(config.height, 1080);
+    }
+
+    /// A fixated video format with the given `(key, frames a second)` rates.
+    fn format_with_rates(rates: &[(u32, u32)]) -> Vec<u8> {
+        use libspa::pod::{self, Value, serialize::PodSerializer};
+
+        let property = |key, value| pod::Property {
+            key,
+            flags: pod::PropertyFlags::empty(),
+            value,
+        };
+        let id = |value| Value::Id(libspa::utils::Id(value));
+        let mut properties = vec![
+            property(
+                libspa::sys::SPA_FORMAT_mediaType,
+                id(libspa::sys::SPA_MEDIA_TYPE_video),
+            ),
+            property(
+                libspa::sys::SPA_FORMAT_mediaSubtype,
+                id(libspa::sys::SPA_MEDIA_SUBTYPE_raw),
+            ),
+        ];
+        properties.extend(rates.iter().map(|&(key, num)| {
+            property(
+                key,
+                Value::Fraction(libspa::utils::Fraction { num, denom: 1 }),
+            )
+        }));
+        let mut bytes = Vec::new();
+        PodSerializer::serialize(
+            std::io::Cursor::new(&mut bytes),
+            &Value::Object(pod::Object {
+                type_: libspa::sys::SPA_TYPE_OBJECT_Format,
+                id: libspa::sys::SPA_PARAM_Format,
+                properties,
+            }),
+        )
+        .expect("format pod");
+        bytes
+    }
+
+    #[test]
+    fn the_negotiated_max_frame_rate_sets_the_interval() {
+        let interval = |rates: &[(u32, u32)]| {
+            let bytes = format_with_rates(rates);
+            negotiated_interval(libspa::pod::Pod::from_bytes(&bytes).expect("pod"))
+        };
+        let (rate, max) = (
+            libspa::sys::SPA_FORMAT_VIDEO_framerate,
+            libspa::sys::SPA_FORMAT_VIDEO_maxFramerate,
+        );
+        assert_eq!(interval(&[(rate, 0), (max, 30)]), Some(33_333_333));
+        assert_eq!(interval(&[(rate, 25)]), Some(40_000_000));
+        assert_eq!(interval(&[(rate, 0)]), None);
+        assert_eq!(interval(&[]), None);
     }
 
     #[test]

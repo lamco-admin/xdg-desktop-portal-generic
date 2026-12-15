@@ -31,6 +31,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Capture is paced to the negotiated frame rate.** Streams claimed a fixed 30 frames a second
+  and the standalone portal captured as fast as the compositor answered, which on COSMIC is about
+  100 a second on a still screen. Streams now offer a variable rate with a `maxFramerate` up to the
+  output's refresh, and each capture is paced to what its consumer negotiates.
+  `set_min_frame_interval` still applies as a floor.
+
 - **Capture requests declare only the damage a buffer lacks.** Every `ext-image-copy-capture`
   frame marked its whole buffer as changed, so a compositor copying by damage redid the whole
   buffer each time. The whole buffer is now marked only when it doesn't hold a finished frame.

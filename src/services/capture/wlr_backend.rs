@@ -116,7 +116,7 @@ impl CaptureBackend for WlrCaptureBackend {
                 source_id: output_global_name,
                 width: source.width,
                 height: source.height,
-                framerate: 30,
+                framerate: source.max_frame_rate(),
                 cursor_metadata: false,
             };
 

@@ -2,7 +2,7 @@
 //! `SPA_META_VideoTransform` and its presentation time in `SPA_META_Header`, read
 //! back by a consumer on the same daemon.
 //!
-//! Both tests are ignored by default. The first needs a running PipeWire
+//! The tests are ignored by default. The first needs a running PipeWire
 //! daemon:
 //! `cargo test --test pipewire_buffer_meta each_buffer -- --ignored`.
 //! The second also needs `WAYLAND_DISPLAY` to name a wlroots compositor with
@@ -41,20 +41,43 @@ const WIDTH: u32 = 64;
 const HEIGHT: u32 = 32;
 const XRGB8888: u32 = 1;
 
-/// An EnumFormat for raw BGRx video of any size and rate.
-fn bgrx_format() -> Vec<u8> {
+/// An EnumFormat for raw BGRx video of any size, at most `max_rate` frames a
+/// second when given and at any rate otherwise.
+fn bgrx_format(max_rate: Option<u32>) -> Vec<u8> {
     let property = |key, value| pod::Property {
         key,
         flags: pod::PropertyFlags::empty(),
         value,
     };
     let mut bytes = Vec::new();
+    // The ranges lamco-pipewire offers: Any framerate, 0/1 included, and a
+    // ceiling.
+    let range = |key, default, min, max| {
+        let fraction = |num| libspa::utils::Fraction { num, denom: 1 };
+        property(
+            key,
+            Value::Choice(pod::ChoiceValue::Fraction(libspa::utils::Choice(
+                libspa::utils::ChoiceFlags::empty(),
+                libspa::utils::ChoiceEnum::Range {
+                    default: fraction(default),
+                    min: fraction(min),
+                    max: fraction(max),
+                },
+            ))),
+        )
+    };
+    let rates = max_rate.into_iter().flat_map(|rate| {
+        [
+            range(libspa::sys::SPA_FORMAT_VIDEO_framerate, rate, 0, 1000),
+            range(libspa::sys::SPA_FORMAT_VIDEO_maxFramerate, rate, 1, rate),
+        ]
+    });
     PodSerializer::serialize(
         std::io::Cursor::new(&mut bytes),
         &Value::Object(pod::Object {
             type_: libspa::sys::SPA_TYPE_OBJECT_Format,
             id: libspa::sys::SPA_PARAM_EnumFormat,
-            properties: vec![
+            properties: [
                 property(
                     libspa::sys::SPA_FORMAT_mediaType,
                     Value::Id(Id(libspa::sys::SPA_MEDIA_TYPE_video)),
@@ -67,7 +90,10 @@ fn bgrx_format() -> Vec<u8> {
                     libspa::sys::SPA_FORMAT_VIDEO_format,
                     Value::Id(Id(libspa::sys::SPA_VIDEO_FORMAT_BGRx)),
                 ),
-            ],
+            ]
+            .into_iter()
+            .chain(rates)
+            .collect(),
         }),
     )
     .expect("format pod");
@@ -116,7 +142,12 @@ fn monotonic_nanos() -> i64 {
 
 /// Connects to `node_id` and sends what every buffer it gets says, until
 /// `stop` says so.
-fn consume(node_id: u32, seen: mpsc::Sender<Seen>, stop: &mpsc::Receiver<()>) {
+fn consume(
+    node_id: u32,
+    max_rate: Option<u32>,
+    seen: mpsc::Sender<Seen>,
+    stop: &mpsc::Receiver<()>,
+) {
     let mainloop = pipewire::main_loop::MainLoopBox::new(None).expect("main loop");
     let context = pipewire::context::ContextBox::new(mainloop.loop_(), None).expect("context");
     let core = context.connect(None).expect("a running PipeWire daemon");
@@ -149,7 +180,7 @@ fn consume(node_id: u32, seen: mpsc::Sender<Seen>, stop: &mpsc::Receiver<()>) {
         })
         .register()
         .expect("listener");
-    let format = bgrx_format();
+    let format = bgrx_format(max_rate);
     // PipeWire gives a buffer only the metas both ends offer, so the consumer
     // asks for these, as OBS does.
     let transform_meta = meta_param(
@@ -197,7 +228,7 @@ async fn each_buffer_carries_its_frames_transform_and_presentation_time() {
 
     let (seen_tx, seen) = mpsc::channel();
     let (stop_tx, stop) = mpsc::channel();
-    let consumer = thread::spawn(move || consume(node_id, seen_tx, &stop));
+    let consumer = thread::spawn(move || consume(node_id, None, seen_tx, &stop));
 
     let pixels = vec![0_u8; (WIDTH * HEIGHT * 4) as usize];
     for (transform, presentation_time) in [
@@ -267,7 +298,7 @@ async fn live_compositor_presentation_time_reaches_the_consumer() {
         .node_id;
     let (seen_tx, seen) = mpsc::channel();
     let (consumer_stop_tx, consumer_stop) = mpsc::channel();
-    let consumer = thread::spawn(move || consume(node_id, seen_tx, &consumer_stop));
+    let consumer = thread::spawn(move || consume(node_id, None, seen_tx, &consumer_stop));
     // Let the consumer link before the first frame is queued.
     thread::sleep(Duration::from_millis(500));
 
@@ -344,6 +375,73 @@ async fn live_compositor_presentation_time_reaches_the_consumer() {
     assert!(buffers.iter().all(|buffer| buffer.pts > started));
     assert!(delays.iter().all(|&delay| delay > 0));
     assert!(buffers.windows(2).all(|pair| pair[0].pts < pair[1].pts));
+}
+
+#[tokio::test]
+#[ignore = "needs PipeWire and a wlroots compositor"]
+async fn live_compositor_capture_is_paced_to_the_negotiated_rate() {
+    let mut connection = WaylandConnection::connect().expect("compositor");
+    let (health_tx, mut health) = health_channel();
+    connection.set_health_sender(health_tx);
+    let manager = Arc::new(PipeWireManager::start().expect("PipeWire manager"));
+    let (stop, shared, capture_tx, event_loop) =
+        connection.spawn_event_loop_with_frame_channel(Arc::clone(&manager), None);
+
+    let output = shared
+        .lock()
+        .expect("state")
+        .sources
+        .first()
+        .cloned()
+        .expect("an output");
+    let node_id = manager
+        .create_stream(StreamConfig {
+            source_id: output.id,
+            width: output.width,
+            height: output.height,
+            framerate: 60,
+            cursor_metadata: false,
+        })
+        .await
+        .expect("portal stream")
+        .node_id;
+    assert_eq!(
+        manager.frame_interval(node_id),
+        Some(Duration::from_nanos(1_000_000_000 / 60)),
+        "the offered rate applies before a consumer negotiates"
+    );
+    let (seen_tx, seen) = mpsc::channel();
+    let (consumer_stop_tx, consumer_stop) = mpsc::channel();
+    let consumer = thread::spawn(move || consume(node_id, Some(10), seen_tx, &consumer_stop));
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        manager.frame_interval(node_id),
+        Some(Duration::from_millis(100))
+    );
+
+    capture_tx
+        .send(CaptureCommand::StartCapture {
+            output_global_name: output.id,
+            node_id,
+            width: output.width,
+            height: output.height,
+            cursor_mode: CursorMode::Hidden,
+        })
+        .expect("start capture");
+    thread::sleep(Duration::from_secs(3));
+
+    stop.store(true, Ordering::SeqCst);
+    event_loop.join().expect("event loop");
+    let _ = consumer_stop_tx.send(());
+    consumer.join().expect("consumer thread");
+
+    let captured = std::iter::from_fn(|| health.try_recv().ok())
+        .filter(|event| matches!(event, PortalHealthEvent::FrameCaptured { .. }))
+        .count();
+    let buffers = seen.try_iter().count();
+    println!("{captured} frames captured, {buffers} buffers consumed in 3 s at 10 a second");
+    assert!((24..=32).contains(&captured), "frames captured: {captured}");
+    assert!((24..=32).contains(&buffers), "buffers consumed: {buffers}");
 }
 
 #[test]

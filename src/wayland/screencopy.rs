@@ -36,7 +36,10 @@ use super::dispatch::WaylandState;
 use crate::{
     pipewire::PipeWireManager,
     types::{CursorMode, DamageRect},
-    wayland::ScreenshotData,
+    wayland::{
+        ScreenshotData,
+        pacing::{self, Schedule},
+    },
 };
 
 /// Information about a buffer format offered by the compositor for a frame.
@@ -260,10 +263,8 @@ pub struct ActiveCapture {
     /// is removed (no next-frame loop).
     pub screenshot_reply:
         Option<tokio::sync::oneshot::Sender<std::result::Result<ScreenshotData, String>>>,
-    /// Earliest instant at which the next `capture_output` request is
-    /// allowed. Set to "now" on every issued request; consulted by
-    /// `request_next_frame`/`pump_paced_requests` to pace the capture loop.
-    next_request_due: Instant,
+    /// When the next frame may be asked for.
+    schedule: Schedule,
     /// Frames delivered for this capture. The first is always a plain
     /// `copy()`, so it arrives at once and whole; later ones may use
     /// `copy_with_damage()` (see [`ScreencopyState::set_copy_with_damage`]).
@@ -570,7 +571,12 @@ impl ScreencopyState {
             copy_sent: false,
             screenshot_reply: None,
             capture_started: None,
-            next_request_due: Instant::now() + self.min_frame_interval,
+            schedule: {
+                let now = Instant::now();
+                let mut schedule = Schedule::new(now);
+                schedule.issued(now, self.min_frame_interval);
+                schedule
+            },
             frames_delivered: 0,
             damage_requested: false,
             pending_damage: Vec::new(),
@@ -682,7 +688,7 @@ impl ScreencopyState {
             copy_sent: false,
             screenshot_reply: Some(reply),
             capture_started: None,
-            next_request_due: Instant::now(),
+            schedule: Schedule::new(Instant::now()),
             frames_delivered: 0,
             damage_requested: false,
             pending_damage: Vec::new(),
@@ -1074,17 +1080,25 @@ impl ScreencopyState {
         self.request_next_frame(node_id, qh);
     }
 
+    /// The shortest time between two of this stream's capture requests.
+    fn frame_interval(&self, node_id: u32) -> Duration {
+        pacing::frame_interval(
+            self.min_frame_interval,
+            self.pipewire.as_deref(),
+            self.frame_tx.is_some(),
+            node_id,
+        )
+    }
+
     /// Request the next frame from the compositor, subject to pacing.
     ///
-    /// If `min_frame_interval` hasn't elapsed since the last request, this
-    /// defers rather than issuing immediately — `pump_paced_requests` picks
-    /// it up once due. With pacing disabled (the default), this always
-    /// issues immediately, matching the original unpaced behavior.
+    /// A request that comes before its time is deferred, and
+    /// `pump_paced_requests` issues it once due.
     fn request_next_frame(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
-        let Some(capture) = self.captures.get(&node_id) else {
+        let Some(capture) = self.captures.get_mut(&node_id) else {
             return;
         };
-        if Instant::now() < capture.next_request_due {
+        if !capture.schedule.try_at(Instant::now()) {
             return;
         }
         self.issue_next_frame_request(node_id, qh);
@@ -1095,6 +1109,7 @@ impl ScreencopyState {
     /// immediately, or from `pump_paced_requests` once a deferred
     /// capture's pacing interval has elapsed.
     fn issue_next_frame_request(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
+        let interval = self.frame_interval(node_id);
         let Some(manager) = &self.manager else { return };
 
         let Some(capture) = self.captures.get_mut(&node_id) else {
@@ -1110,7 +1125,7 @@ impl ScreencopyState {
         let cursor = i32::from(capture.cursor_overlay);
         let frame = manager.capture_output(cursor, &capture.output, qh, node_id);
         capture.pending_frame = Some(frame);
-        capture.next_request_due = Instant::now() + self.min_frame_interval;
+        capture.schedule.issued(Instant::now(), interval);
     }
 
     /// Issue deferred frame requests whose pacing interval has elapsed.
@@ -1120,9 +1135,6 @@ impl ScreencopyState {
     /// again. The event loop calls this periodically so paced captures
     /// still make progress.
     pub fn pump_paced_requests(&mut self, qh: &QueueHandle<WaylandState>) {
-        if self.min_frame_interval.is_zero() {
-            return;
-        }
         let now = Instant::now();
         let due: Vec<u32> = self
             .captures
@@ -1130,7 +1142,7 @@ impl ScreencopyState {
             .filter(|(_, c)| {
                 c.pending_frame.is_none()
                     && c.screenshot_reply.is_none()
-                    && now >= c.next_request_due
+                    && c.schedule.is_overdue(now)
             })
             .map(|(&id, _)| id)
             .collect();
@@ -1143,13 +1155,10 @@ impl ScreencopyState {
     /// if any. Used by the event loop to size its poll timeout so paced
     /// captures aren't held back by a coarser fixed timeout.
     pub fn next_pump_wakeup(&self) -> Option<Instant> {
-        if self.min_frame_interval.is_zero() {
-            return None;
-        }
         self.captures
             .values()
             .filter(|c| c.pending_frame.is_none() && c.screenshot_reply.is_none())
-            .map(|c| c.next_request_due)
+            .filter_map(|c| c.schedule.wakeup())
             .min()
     }
 }
@@ -1284,7 +1293,7 @@ mod tests {
             buffer_done_received: false,
             copy_sent: false,
             screenshot_reply: None,
-            next_request_due: Instant::now(),
+            schedule: Schedule::new(Instant::now()),
             frames_delivered: 0,
             damage_requested: false,
             pending_damage: Vec::new(),

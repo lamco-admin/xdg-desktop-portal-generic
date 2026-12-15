@@ -23,8 +23,8 @@ use std::{
     collections::HashMap,
     os::unix::io::OwnedFd,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -134,6 +134,9 @@ impl std::fmt::Debug for PipeWireCommand {
     }
 }
 
+/// The streams' negotiated frame intervals, shared with the PipeWire thread.
+type FrameIntervals = Arc<Mutex<HashMap<u32, Arc<AtomicU64>>>>;
+
 /// Manages the PipeWire thread and provides an async command interface.
 ///
 /// The manager spawns a dedicated OS thread running the PipeWire main loop.
@@ -147,6 +150,8 @@ pub struct PipeWireManager {
     running: Arc<AtomicBool>,
     /// Thread join handle.
     thread_handle: Option<thread::JoinHandle<()>>,
+    /// Each stream's negotiated frame interval in nanoseconds, by node ID.
+    frame_intervals: FrameIntervals,
     /// Set for a manager made by [`PipeWireManager::detached`]: the next stream id it hands out.
     local_ids: Option<std::sync::atomic::AtomicU32>,
 }
@@ -165,11 +170,13 @@ impl PipeWireManager {
         let (command_tx, command_rx) = mpsc::channel::<PipeWireCommand>();
         let running = Arc::new(AtomicBool::new(true));
         let running_clone = Arc::clone(&running);
+        let frame_intervals = FrameIntervals::default();
+        let intervals_clone = Arc::clone(&frame_intervals);
 
         let thread_handle = thread::Builder::new()
             .name("pipewire-main".to_string())
             .spawn(move || {
-                if let Err(e) = Self::run_thread(&command_rx, &running_clone) {
+                if let Err(e) = Self::run_thread(&command_rx, &running_clone, &intervals_clone) {
                     tracing::error!("PipeWire thread exited with error: {}", e);
                 }
             })
@@ -181,6 +188,7 @@ impl PipeWireManager {
             command_tx,
             running,
             thread_handle: Some(thread_handle),
+            frame_intervals,
             local_ids: None,
         })
     }
@@ -203,8 +211,22 @@ impl PipeWireManager {
             command_tx,
             running: Arc::new(AtomicBool::new(false)),
             thread_handle: None,
+            frame_intervals: FrameIntervals::default(),
             local_ids: Some(std::sync::atomic::AtomicU32::new(LOCAL_ID_BASE)),
         }
+    }
+
+    /// The shortest time between frames that stream `node_id`'s consumer
+    /// negotiated, or the offered rate's before one has. `None` for a stream
+    /// this manager doesn't have, as with a detached one.
+    pub fn frame_interval(&self, node_id: u32) -> Option<Duration> {
+        let nanos = self
+            .frame_intervals
+            .lock()
+            .ok()?
+            .get(&node_id)?
+            .load(Ordering::Relaxed);
+        (nanos > 0).then(|| Duration::from_nanos(nanos))
     }
 
     /// Whether this manager was made by [`PipeWireManager::detached`].
@@ -224,6 +246,7 @@ impl PipeWireManager {
     fn run_thread(
         command_rx: &mpsc::Receiver<PipeWireCommand>,
         running: &Arc<AtomicBool>,
+        frame_intervals: &FrameIntervals,
     ) -> Result<(), PortalError> {
         let mainloop = pipewire::main_loop::MainLoopBox::new(None)
             .map_err(|e| PortalError::PipeWire(format!("Failed to create main loop: {e}")))?;
@@ -305,6 +328,9 @@ impl PipeWireManager {
                                     height = config.height,
                                     "PipeWire stream created"
                                 );
+                                if let Ok(mut intervals) = frame_intervals.lock() {
+                                    intervals.insert(node_id, pw_stream.frame_interval_handle());
+                                }
                                 streams.insert(node_id, pw_stream);
                                 let _ = reply.send(Ok(StreamIds { node_id, serial }));
                             }
@@ -316,6 +342,9 @@ impl PipeWireManager {
                     }
 
                     PipeWireCommand::DestroyStream { node_id, reply } => {
+                        if let Ok(mut intervals) = frame_intervals.lock() {
+                            intervals.remove(&node_id);
+                        }
                         if let Some(pw_stream) = streams.remove(&node_id) {
                             pw_stream.disconnect();
                             tracing::info!(node_id = node_id, "PipeWire stream destroyed");

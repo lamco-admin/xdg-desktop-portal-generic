@@ -31,6 +31,17 @@ pub struct SourceInfo {
     pub source_type: SourceType,
 }
 
+impl SourceInfo {
+    /// The refresh rate in whole frames a second, rounded up: The highest rate
+    /// a stream of this source is offered. 60 when the compositor gave none.
+    pub(crate) fn max_frame_rate(&self) -> u32 {
+        match self.refresh_rate.div_ceil(1000) {
+            0 => 60,
+            rate => rate,
+        }
+    }
+}
+
 /// Type of capturable source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -618,6 +629,29 @@ pub fn swap_rb_channels_in_place(data: &mut [u8], width: u32, height: u32, strid
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_offered_rate_is_the_refresh_rounded_up() {
+        let at = |refresh_rate| {
+            SourceInfo {
+                id: 1,
+                name: String::new(),
+                description: String::new(),
+                width: 1,
+                height: 1,
+                refresh_rate,
+                x: 0,
+                y: 0,
+                scale: 1,
+                source_type: SourceType::Monitor,
+            }
+            .max_frame_rate()
+        };
+        assert_eq!(at(60_000), 60);
+        assert_eq!(at(59_940), 60);
+        assert_eq!(at(143_912), 144);
+        assert_eq!(at(0), 60);
+    }
 
     #[test]
     fn test_pointer_barrier_valid_horizontal() {

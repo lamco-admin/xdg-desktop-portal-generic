@@ -1,0 +1,142 @@
+//! When each capture's next frame is asked for.
+//!
+//! A compositor may answer a capture request at once, on a still screen too
+//! (COSMIC does for shared memory, wayfire for wlr-screencopy), so the request
+//! rate is what limits the frame rate. It comes from what the stream's consumer
+//! negotiated, and from the embedder's floor.
+
+use std::time::{Duration, Instant};
+
+use crate::pipewire::PipeWireManager;
+
+/// The shortest time between two of a stream's capture requests: The slower of
+/// the embedder's `floor` and the rate the stream's consumer negotiated. A
+/// direct channel consumer isn't bound by a PipeWire negotiation.
+pub(super) fn frame_interval(
+    floor: Duration,
+    pipewire: Option<&PipeWireManager>,
+    direct_channel: bool,
+    node_id: u32,
+) -> Duration {
+    let negotiated = pipewire
+        .filter(|_| !direct_channel)
+        .and_then(|pipewire| pipewire.frame_interval(node_id));
+    floor.max(negotiated.unwrap_or_default())
+}
+
+/// One capture's request schedule.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Schedule {
+    due: Instant,
+    /// A request is waiting for `due`.
+    deferred: bool,
+}
+
+impl Schedule {
+    /// A schedule whose first request may go from `due` on.
+    pub(super) fn new(due: Instant) -> Self {
+        Self {
+            due,
+            deferred: false,
+        }
+    }
+
+    /// Whether a request may go at `now`. When it may not, it's noted as
+    /// waiting, for [`Self::is_overdue`] to pick up.
+    pub(super) fn try_at(&mut self, now: Instant) -> bool {
+        self.deferred = now < self.due;
+        !self.deferred
+    }
+
+    /// A request went at `now`.
+    ///
+    /// The next one keeps to the schedule when this one was late by less than
+    /// `interval`, so lateness doesn't add up and lower the rate. After a longer
+    /// pause the schedule starts over, so the pause isn't followed by a burst.
+    pub(super) fn issued(&mut self, now: Instant, interval: Duration) {
+        let scheduled = self.due + interval;
+        self.due = if scheduled > now {
+            scheduled
+        } else {
+            now + interval
+        };
+        self.deferred = false;
+    }
+
+    /// Whether a waiting request's time has come.
+    pub(super) fn is_overdue(&self, now: Instant) -> bool {
+        self.deferred && now >= self.due
+    }
+
+    /// When the waiting request is due, if one is waiting.
+    pub(super) fn wakeup(&self) -> Option<Instant> {
+        self.deferred.then_some(self.due)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INTERVAL: Duration = Duration::from_millis(100);
+
+    fn after(start: Instant, millis: u64) -> Instant {
+        start + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn a_late_request_keeps_to_the_schedule() {
+        let start = Instant::now();
+        let mut schedule = Schedule::new(start);
+        schedule.issued(start, INTERVAL);
+        // 30 ms late: The next is still due at 200, not 230.
+        schedule.issued(after(start, 130), INTERVAL);
+        assert!(!schedule.try_at(after(start, 199)));
+        assert!(schedule.is_overdue(after(start, 200)));
+    }
+
+    #[test]
+    fn a_long_pause_starts_the_schedule_over() {
+        let start = Instant::now();
+        let mut schedule = Schedule::new(start);
+        schedule.issued(start, INTERVAL);
+        schedule.issued(after(start, 5_000), INTERVAL);
+        assert!(!schedule.try_at(after(start, 5_099)));
+        assert!(schedule.try_at(after(start, 5_100)));
+    }
+
+    #[test]
+    fn only_a_request_that_had_to_wait_is_picked_up_later() {
+        let start = Instant::now();
+        let mut schedule = Schedule::new(start);
+        schedule.issued(start, INTERVAL);
+        assert_eq!(schedule.wakeup(), None);
+        assert!(!schedule.is_overdue(after(start, 500)));
+
+        assert!(!schedule.try_at(after(start, 10)));
+        assert_eq!(schedule.wakeup(), Some(after(start, 100)));
+        assert!(schedule.is_overdue(after(start, 100)));
+    }
+
+    #[test]
+    fn without_an_interval_nothing_waits() {
+        let start = Instant::now();
+        let mut schedule = Schedule::new(start);
+        schedule.issued(start, Duration::ZERO);
+        assert!(schedule.try_at(after(start, 1)));
+        assert_eq!(schedule.wakeup(), None);
+    }
+
+    #[test]
+    fn a_detached_stream_has_only_the_floor() {
+        let detached = PipeWireManager::detached();
+        assert_eq!(
+            frame_interval(INTERVAL, Some(&detached), false, 1),
+            INTERVAL
+        );
+        assert_eq!(
+            frame_interval(Duration::ZERO, None, false, 1),
+            Duration::ZERO
+        );
+    }
+}

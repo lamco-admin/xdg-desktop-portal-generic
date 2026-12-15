@@ -54,6 +54,7 @@ use wayland_protocols::ext::{
 use super::{
     cursor::{CursorCapture, CursorImageKey, CursorSessionKey, FrameCursor},
     dispatch::WaylandState,
+    pacing::{self, Schedule},
     screencopy::{BufferFormatInfo, ShmFrameBuffer, content_age},
 };
 use crate::{
@@ -166,10 +167,8 @@ pub struct ActiveExtCapture {
     pub capture_started: Option<Instant>,
     /// The pending frame's `presentation_time`, if the compositor has sent it.
     pub pending_presentation_time: Option<Duration>,
-    /// Earliest instant at which the next frame capture is allowed. Set to
-    /// "now" on every issued request; consulted by
-    /// `request_next_frame`/`pump_paced_requests` to pace the capture loop.
-    next_request_due: Instant,
+    /// When the next frame may be asked for.
+    schedule: Schedule,
     /// Whether the session paints the cursor into frames, kept so a restart
     /// asks for the same.
     paint_cursors: bool,
@@ -346,7 +345,7 @@ impl ExtCaptureState {
             timeout_reported: false,
             capture_started: None,
             pending_presentation_time: None,
-            next_request_due: Instant::now() + self.min_frame_interval,
+            schedule: Schedule::new(Instant::now()),
             paint_cursors,
             output_mode: None,
             cursor_metadata: cursor_mode == CursorMode::Metadata,
@@ -450,7 +449,7 @@ impl ExtCaptureState {
         capture.capture_started = None;
         capture.pending_presentation_time = None;
         capture.last_content = None;
-        capture.next_request_due = Instant::now();
+        capture.schedule = Schedule::new(Instant::now());
         self.attach_cursor(node_id, qh);
     }
 
@@ -525,7 +524,7 @@ impl ExtCaptureState {
     /// Send a cursor-only update if the pointer changed, one is due and the
     /// stream has had a frame to describe it with.
     fn send_cursor_update(&mut self, node_id: u32) {
-        let interval = self.cursor_interval();
+        let interval = self.cursor_interval(node_id);
         let Some(capture) = self.captures.get_mut(&node_id) else {
             return;
         };
@@ -564,8 +563,9 @@ impl ExtCaptureState {
 
     /// How often cursor-only updates go out: The capture pacing, and at most
     /// 60 a second.
-    fn cursor_interval(&self) -> Duration {
-        self.min_frame_interval.max(Duration::from_micros(16_667))
+    fn cursor_interval(&self, node_id: u32) -> Duration {
+        self.frame_interval(node_id)
+            .max(Duration::from_micros(16_667))
     }
 
     /// Start a one-shot screenshot capture via the ext protocol.
@@ -615,7 +615,7 @@ impl ExtCaptureState {
             timeout_reported: false,
             capture_started: None,
             pending_presentation_time: None,
-            next_request_due: Instant::now(),
+            schedule: Schedule::new(Instant::now()),
             paint_cursors: true,
             output_mode: None,
             cursor_metadata: false,
@@ -770,6 +770,10 @@ impl ExtCaptureState {
         }
 
         capture.send_frame_request(node_id, qh);
+        let interval = self.frame_interval(node_id);
+        if let Some(capture) = self.captures.get_mut(&node_id) {
+            capture.schedule.issued(Instant::now(), interval);
+        }
     }
 
     /// Handle a `damage` event from a capture frame.
@@ -942,7 +946,7 @@ impl ExtCaptureState {
         height: u32,
         format_raw: u32,
     ) -> Option<FrameCursor> {
-        let interval = self.cursor_interval();
+        let interval = self.cursor_interval(node_id);
         let capture = self.captures.get_mut(&node_id)?;
         let transform = claim.transform().unwrap_or_default();
         capture.last_content = Some((transform, width, height, format_raw));
@@ -1109,20 +1113,25 @@ impl ExtCaptureState {
         timed_out
     }
 
+    /// The shortest time between two of this stream's capture requests.
+    fn frame_interval(&self, node_id: u32) -> Duration {
+        pacing::frame_interval(
+            self.min_frame_interval,
+            self.pipewire.as_deref(),
+            self.frame_tx.is_some(),
+            node_id,
+        )
+    }
+
     /// Request the next frame in the capture loop, subject to pacing.
     ///
-    /// If `min_frame_interval` hasn't elapsed since the last request, this
-    /// defers rather than issuing immediately — `pump_paced_requests` picks
-    /// it up once due. With pacing disabled (the default), this always
-    /// issues immediately, matching the original unpaced behavior.
+    /// A request that comes before its time is deferred, and
+    /// `pump_paced_requests` issues it once due.
     fn request_next_frame(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
-        let Some(capture) = self.captures.get(&node_id) else {
+        let Some(capture) = self.captures.get_mut(&node_id) else {
             return;
         };
-        if capture.stopped {
-            return;
-        }
-        if Instant::now() < capture.next_request_due {
+        if capture.stopped || !capture.schedule.try_at(Instant::now()) {
             return;
         }
         self.issue_next_frame_request(node_id, qh);
@@ -1133,6 +1142,7 @@ impl ExtCaptureState {
     /// or from `pump_paced_requests` once a deferred capture's pacing
     /// interval has elapsed.
     fn issue_next_frame_request(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
+        let interval = self.frame_interval(node_id);
         let Some(capture) = self.captures.get_mut(&node_id) else {
             return;
         };
@@ -1148,7 +1158,7 @@ impl ExtCaptureState {
         }
 
         capture.send_frame_request(node_id, qh);
-        capture.next_request_due = Instant::now() + self.min_frame_interval;
+        capture.schedule.issued(Instant::now(), interval);
     }
 
     /// Issue deferred frame requests whose pacing interval has elapsed.
@@ -1167,14 +1177,11 @@ impl ExtCaptureState {
         for node_id in dirty {
             self.send_cursor_update(node_id);
         }
-        if self.min_frame_interval.is_zero() {
-            return;
-        }
         let now = Instant::now();
         let due: Vec<u32> = self
             .captures
             .iter()
-            .filter(|(_, c)| c.held_back_by_pacing() && now >= c.next_request_due)
+            .filter(|(_, c)| c.held_back_by_pacing() && c.schedule.is_overdue(now))
             .map(|(&id, _)| id)
             .collect();
         for node_id in due {
@@ -1192,15 +1199,12 @@ impl ExtCaptureState {
             .filter(|c| c.cursor_dirty && c.last_content.is_some())
             .map(|c| c.next_cursor_due)
             .min();
-        let frame = if self.min_frame_interval.is_zero() {
-            None
-        } else {
-            self.captures
-                .values()
-                .filter(|c| c.held_back_by_pacing())
-                .map(|c| c.next_request_due)
-                .min()
-        };
+        let frame = self
+            .captures
+            .values()
+            .filter(|c| c.held_back_by_pacing())
+            .filter_map(|c| c.schedule.wakeup())
+            .min();
         cursor.into_iter().chain(frame).min()
     }
 }
@@ -1233,7 +1237,7 @@ mod tests {
             timeout_reported: false,
             capture_started: None,
             pending_presentation_time: None,
-            next_request_due: Instant::now(),
+            schedule: Schedule::new(Instant::now()),
             paint_cursors: false,
             output_mode: None,
             cursor_metadata: false,
@@ -1251,7 +1255,11 @@ mod tests {
         let queue = connection.new_event_queue::<WaylandState>();
         let mut state = ExtCaptureState::default();
         state.set_min_frame_interval(Duration::from_millis(1));
-        state.captures.insert(9, awaiting_constraints(&connection));
+        let mut capture = awaiting_constraints(&connection);
+        capture.schedule = Schedule::new(Instant::now() + Duration::from_millis(1));
+        assert!(!capture.schedule.try_at(Instant::now()));
+        state.captures.insert(9, capture);
+        std::thread::sleep(Duration::from_millis(2));
 
         state.pump_paced_requests(&queue.handle());
         assert!(
