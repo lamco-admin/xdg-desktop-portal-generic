@@ -456,7 +456,6 @@ impl RemoteDesktopInterface {
     #[zbus(name = "Start")]
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "D-Bus method signature; consent, capture and rollback form one transaction"
     )]
     async fn start(

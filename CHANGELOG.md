@@ -119,13 +119,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ScreenCast.Start` refuses a session with selected devices.** Its dialog
   asks about the screen only, so it can't start a RemoteDesktop session whose
   devices the user was never asked about.
+- Reported privately, and fixed, by ParticleG.
+
+- **`XDP_GENERIC_CONSENT=off` turns the question off, for a machine nobody sits
+  at.** A headless desktop, a kiosk or a VM driven by another program can't
+  answer a dialog, and without one `Start` fails. With the setting, sessions
+  start without asking, as in 2.0.1 through 3.1.1, and the backend logs a
+  warning at startup. Only the exact word `off` does it: `ask`, an empty value
+  and any other value, including `false`, `0` and typos, keep asking.
 
 ### Upgrading from 3.1
 
 - `Start` needs an Access dialog on the session bus: xdg-desktop-portal-gtk
   by default, or the backend named by the new `XDP_GENERIC_ACCESS_SERVICE`,
   such as `org.freedesktop.impl.portal.desktop.cosmic`. Without one, `Start`
-  fails instead of starting unprompted.
+  fails instead of starting unprompted. On a machine nobody sits at, set
+  `XDP_GENERIC_CONSENT=off` to restore the old behavior knowingly.
 - With no source picker, the dialog offers every output, the first
   preselected; `XDP_GENERIC_AUTO_SELECT=none` still cancels instead.
 

@@ -25,26 +25,54 @@ const REQUEST_INTERFACE: &str = "org.freedesktop.impl.portal.Request";
 /// An Access dialog choice: id, label, values (empty for a checkbox), initial.
 type AccessChoice = (String, String, Vec<(String, String)>, String);
 
-/// The portal backend whose Access dialog asks for consent.
+/// The portal backend whose Access dialog asks for consent, and whether
+/// `Start` asks at all.
 ///
 /// The frontend doesn't route a backend's own calls, so the backend names
 /// the Access implementation itself: xdg-desktop-portal-gtk by default, or
 /// the well-known name in `XDP_GENERIC_ACCESS_SERVICE`, such as COSMIC's
 /// `org.freedesktop.impl.portal.desktop.cosmic`. If that service is missing,
 /// `Start` fails rather than starting without asking.
+///
+/// A machine nobody sits at (a headless desktop, a kiosk, a VM driven by
+/// another program) has no one to answer a dialog. For it, and only for it,
+/// `XDP_GENERIC_CONSENT=off` skips the dialog. Nothing else turns consent off:
+/// a misspelled value, an invalid service name and an empty value all ask.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AccessService(String);
+pub(crate) struct AccessService {
+    /// The well-known bus name of the Access implementation.
+    name: String,
+    /// Whether `Start` asks the user first. Only `XDP_GENERIC_CONSENT=off` clears it.
+    ask: bool,
+}
 
 impl Default for AccessService {
     fn default() -> Self {
-        Self(DEFAULT_ACCESS_SERVICE.to_string())
+        Self {
+            name: DEFAULT_ACCESS_SERVICE.to_string(),
+            ask: true,
+        }
     }
 }
 
 impl AccessService {
-    /// Read `XDP_GENERIC_ACCESS_SERVICE`.
+    /// Read `XDP_GENERIC_ACCESS_SERVICE` and `XDP_GENERIC_CONSENT`.
+    ///
+    /// Logs a warning, once per process, when consent is off.
     pub(crate) fn from_env() -> Self {
-        Self::parse(std::env::var("XDP_GENERIC_ACCESS_SERVICE").ok().as_deref())
+        let service = Self::parse(std::env::var("XDP_GENERIC_ACCESS_SERVICE").ok().as_deref())
+            .with_consent(std::env::var("XDP_GENERIC_CONSENT").ok().as_deref());
+        if !service.ask {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "XDP_GENERIC_CONSENT=off: ScreenCast and RemoteDesktop sessions start without \
+                     asking the user, so any program that can reach this portal can capture the \
+                     screen and send input. Use it only where no one is there to answer a dialog"
+                );
+            });
+        }
+        service
     }
 
     /// A well-known bus name, or the default for an unset, empty or invalid
@@ -52,9 +80,10 @@ impl AccessService {
     pub(super) fn parse(value: Option<&str>) -> Self {
         match value.map(str::trim) {
             None | Some("") => Self::default(),
-            Some(name) if zbus::names::WellKnownName::try_from(name).is_ok() => {
-                Self(name.to_string())
-            }
+            Some(name) if zbus::names::WellKnownName::try_from(name).is_ok() => Self {
+                name: name.to_string(),
+                ask: true,
+            },
             Some(other) => {
                 tracing::warn!(
                     value = other,
@@ -65,6 +94,36 @@ impl AccessService {
             }
         }
     }
+
+    /// Apply a `XDP_GENERIC_CONSENT` value. Only `off` (any case, trimmed)
+    /// stops `Start` from asking; unset, empty, `ask` and anything else, such as
+    /// `false`, `0` or a typo, keep asking, so a mistake never removes the check.
+    pub(super) fn with_consent(mut self, value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some(setting) if setting.eq_ignore_ascii_case("off") => self.ask = false,
+            None | Some("") => {}
+            Some(setting) if setting.eq_ignore_ascii_case("ask") => {}
+            Some(other) => {
+                tracing::warn!(
+                    value = other,
+                    "XDP_GENERIC_CONSENT is neither \"ask\" nor \"off\", so the user is still asked"
+                );
+            }
+        }
+        self
+    }
+}
+
+/// What a session gets when nobody is asked: every offered source if a picker
+/// or a restore grant chose them, otherwise the first one, as 2.0.1 selected.
+fn unasked_selection(offer: Option<&SourceOffer>) -> Vec<SourceInfo> {
+    offer.map_or_else(Vec::new, |offer| {
+        if offer.preselect_all {
+            offer.sources.clone()
+        } else {
+            offer.sources.first().cloned().into_iter().collect()
+        }
+    })
 }
 
 /// Ask the user to allow `offer`'s sources and `devices` for one session.
@@ -76,6 +135,11 @@ impl AccessService {
 /// # Errors
 ///
 /// Fails if the Access dialog can't be shown or answers malformed choices.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the dialog needs the connection, the service, the request's three identifiers, what \
+              is offered, the devices and the session's lifetime, all from D-Bus method arguments"
+)]
 pub(crate) async fn request_access(
     connection: &zbus::Connection,
     service: &AccessService,
@@ -91,6 +155,9 @@ pub(crate) async fn request_access(
     let preselect_all = offer.is_some_and(|offer| offer.preselect_all);
     if ended(&lifetime) || (sources.is_empty() && !devices.any()) {
         return Ok(None);
+    }
+    if !service.ask {
+        return Ok(Some(unasked_selection(offer)));
     }
 
     let mut options: HashMap<&str, Variant<'static>> = HashMap::new();
@@ -109,7 +176,7 @@ pub(crate) async fn request_access(
     let handle = handle.to_owned();
     let app_id = app_id.to_owned();
     let parent_window = parent_window.to_owned();
-    let service = service.0.clone();
+    let service = service.name.clone();
 
     // The task outlives a dropped Start future long enough to close the
     // dialog. It isn't aborted: a D-Bus send cut off midway can leave a
@@ -523,7 +590,7 @@ mod tests {
 
     #[test]
     fn input_only_consent_has_no_source_choices() {
-        assert!(source_choices(&[], false, false).is_empty());
+        assert_eq!(source_choices(&[], false, false).len(), 0);
         assert_eq!(
             validate_response(0, HashMap::new(), 0, false).unwrap(),
             Some(vec![])
@@ -538,7 +605,7 @@ mod tests {
     #[test]
     fn access_service_takes_a_well_known_name_and_otherwise_the_default() {
         let cosmic = "org.freedesktop.impl.portal.desktop.cosmic";
-        assert_eq!(AccessService::parse(Some(cosmic)).0, cosmic);
+        assert_eq!(AccessService::parse(Some(cosmic)).name, cosmic);
         for value in [
             None,
             Some(""),
@@ -548,5 +615,66 @@ mod tests {
         ] {
             assert_eq!(AccessService::parse(value), AccessService::default());
         }
+    }
+
+    #[test]
+    fn the_user_is_asked_unless_consent_is_deliberately_off() {
+        assert!(AccessService::default().ask);
+        for value in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("ask"),
+            Some("ASK"),
+            Some("on"),
+            Some("true"),
+            Some("false"),
+            Some("0"),
+            Some("no"),
+            Some("disabled"),
+            Some("of"),
+            Some("offf"),
+        ] {
+            assert!(
+                AccessService::default().with_consent(value).ask,
+                "{value:?} must keep asking"
+            );
+        }
+        for value in [Some("off"), Some("OFF"), Some(" Off ")] {
+            assert!(
+                !AccessService::default().with_consent(value).ask,
+                "{value:?} turns consent off"
+            );
+        }
+    }
+
+    #[test]
+    fn a_service_name_and_the_consent_setting_are_independent() {
+        let cosmic = "org.freedesktop.impl.portal.desktop.cosmic";
+        let off = AccessService::parse(Some(cosmic)).with_consent(Some("off"));
+        assert_eq!(off.name, cosmic);
+        assert!(!off.ask);
+        let invalid_name = AccessService::parse(Some("not a name")).with_consent(Some("off"));
+        assert_eq!(invalid_name.name, DEFAULT_ACCESS_SERVICE);
+        assert!(!invalid_name.ask);
+    }
+
+    #[test]
+    fn nobody_asked_gets_the_first_source_or_the_choice_already_made() {
+        let every = SourceOffer {
+            sources: sources(),
+            multiple: true,
+            preselect_all: false,
+        };
+        let names = |sources: Vec<SourceInfo>| -> Vec<String> {
+            sources.into_iter().map(|source| source.name).collect()
+        };
+        assert_eq!(names(unasked_selection(Some(&every))), ["eDP-1"]);
+        let chosen = SourceOffer::chosen(sources()[1..].to_vec(), true);
+        assert_eq!(
+            names(unasked_selection(Some(&chosen))),
+            ["DP-1", "HDMI-A-1"]
+        );
+        assert_eq!(unasked_selection(None).len(), 0);
     }
 }

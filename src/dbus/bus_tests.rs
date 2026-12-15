@@ -520,6 +520,27 @@ impl Portal {
             .set_access_service(super::consent::AccessService::parse(Some(service)));
     }
 
+    /// Apply an `XDP_GENERIC_CONSENT` value to both interfaces.
+    async fn set_consent(&self, setting: &str) {
+        let service = || super::consent::AccessService::default().with_consent(Some(setting));
+        self.server
+            .object_server()
+            .interface::<_, RemoteDesktopInterface>(PATH)
+            .await
+            .unwrap()
+            .get_mut()
+            .await
+            .set_access_service(service());
+        self.server
+            .object_server()
+            .interface::<_, ScreenCastInterface>(PATH)
+            .await
+            .unwrap()
+            .get_mut()
+            .await
+            .set_access_service(service());
+    }
+
     async fn session_exists(&self, session: &str) -> bool {
         let handle = ObjectPath::try_from(session).unwrap();
         self.session_manager
@@ -1387,7 +1408,7 @@ async fn start_fails_closed_without_the_configured_access_dialog() {
     let started = remote_desktop_start(&owner, &session, "no_dialog").await;
     assert!(error_name(&started).is_some());
     // The fake gtk dialog would have allowed it; it was never asked.
-    assert!(portal.access.asked().is_empty());
+    assert_eq!(portal.access.asked().len(), 0);
     let body = (path(&session), no_options(), 1.0f64, 1.0f64);
     let refused = call(&owner, PATH, REMOTE_DESKTOP, "NotifyPointerMotion", &body).await;
     assert!(error_name(&refused).is_some());
@@ -1411,7 +1432,7 @@ async fn input_only_session_asks_first_and_denial_grants_nothing() {
     let asked = portal.access.asked();
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].1, "Allow remote control?");
-    assert!(asked[0].2.is_empty());
+    assert_eq!(asked[0].2.len(), 0);
 
     let body = (path(&session), no_options(), 1.0f64, 1.0f64);
     let refused = call(&owner, PATH, REMOTE_DESKTOP, "NotifyPointerMotion", &body).await;
@@ -1474,6 +1495,68 @@ async fn screen_cast_without_picker_captures_only_what_the_dialog_allowed() {
     assert_eq!(choices[0].2.len(), 2);
     assert_eq!(selected_source_names(&portal, &session).await, ["HDMI-A-1"]);
     assert_eq!(captures(), 1);
+}
+
+#[tokio::test]
+async fn consent_off_starts_an_input_session_without_asking() {
+    let Some(portal) = Portal::start().await else {
+        return;
+    };
+    let owner = portal.client().await;
+    // A dialog that would deny is never reached.
+    portal.access.answer(AccessAnswer::Deny);
+    portal.set_consent("off").await;
+    let session = create_remote_desktop(&owner, "off").await;
+    select_devices(&owner, &session, "off").await;
+
+    let reply = remote_desktop_start(&owner, &session, "off").await.unwrap();
+    assert_eq!(response_code(&reply), 0);
+    assert_eq!(portal.access.asked().len(), 0);
+    let body = (path(&session), no_options(), 1.0f64, 1.0f64);
+    let allowed = call(&owner, PATH, REMOTE_DESKTOP, "NotifyPointerMotion", &body).await;
+    assert_eq!(error_name(&allowed), None);
+    assert_eq!(portal.recorded.injected.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn consent_off_captures_the_first_output_without_asking() {
+    let Some(portal) = Portal::start().await else {
+        return;
+    };
+    let owner = portal.client().await;
+    portal.set_source_selection(None, AutoSelect::First).await;
+    portal.access.answer(AccessAnswer::Deny);
+    portal.set_consent("off").await;
+
+    let (session, code) = screen_cast_select(&owner, "sc_off", APP_ID, no_options()).await;
+    assert_eq!(code, 0);
+    screen_cast_start(&owner, &session, "sc_off", APP_ID).await;
+    assert_eq!(portal.access.asked().len(), 0);
+    assert_eq!(selected_source_names(&portal, &session).await, ["eDP-1"]);
+    assert_eq!(*portal.recorded.captures_created.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_misspelled_consent_setting_still_asks() {
+    let Some(portal) = Portal::start().await else {
+        return;
+    };
+    let owner = portal.client().await;
+    portal.access.answer(AccessAnswer::Deny);
+    for (round, setting) in ["of", "false", "disabled"].into_iter().enumerate() {
+        portal.set_consent(setting).await;
+        let tag = format!("typo{round}");
+        let session = create_remote_desktop(&owner, &tag).await;
+        select_devices(&owner, &session, &tag).await;
+        let reply = remote_desktop_start(&owner, &session, &tag).await.unwrap();
+        assert_eq!(
+            response_code(&reply),
+            1,
+            "{setting} must not turn consent off"
+        );
+        assert_eq!(portal.access.asked().len(), round + 1);
+    }
+    assert_eq!(portal.recorded.injected.lock().unwrap().len(), 0);
 }
 
 #[tokio::test]
@@ -1560,7 +1643,7 @@ async fn screen_cast_start_cannot_grant_remote_desktop_devices() {
     )
     .await;
     assert!(error_name(&started).is_some());
-    assert!(portal.access.asked().is_empty());
+    assert_eq!(portal.access.asked().len(), 0);
     assert_eq!(*portal.recorded.captures_created.lock().unwrap(), 0);
     let body = (path(&session), no_options(), 1.0f64, 1.0f64);
     let refused = call(&owner, PATH, REMOTE_DESKTOP, "NotifyPointerMotion", &body).await;

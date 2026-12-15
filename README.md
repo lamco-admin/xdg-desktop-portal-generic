@@ -216,6 +216,7 @@ All configuration is via environment variables, set before the service starts
 | `XDP_GENERIC_SOURCE_PICKER` | path to executable | External tool for ScreenCast source selection UI |
 | `XDP_GENERIC_AUTO_SELECT` | `first`, `none` | With no source picker configured: `first` (the default) lets the consent dialog offer every source, the first preselected; `none` cancels the request |
 | `XDP_GENERIC_ACCESS_SERVICE` | D-Bus well-known name | Portal backend whose Access dialog asks before a session starts (default: `org.freedesktop.impl.portal.desktop.gtk`) |
+| `XDP_GENERIC_CONSENT` | `ask`, `off` | `ask` (the default) shows the Access dialog before a session starts; `off` skips it, for a machine nobody sits at (see below). Any other value keeps asking |
 | `XDP_GENERIC_COLOR_PICKER` | path to executable | External tool for Screenshot color picking |
 
 #### Asking Before a Session Starts
@@ -233,6 +234,17 @@ On a desktop whose own portal backend provides the Access dialog, set
 `org.freedesktop.impl.portal.desktop.cosmic` on COSMIC. If the named service
 isn't running and can't be activated, `Start` fails; it never starts without
 asking.
+
+**A machine nobody sits at.** A headless desktop, a kiosk or a virtual machine
+driven by another program has no one to answer the dialog, and without a
+dialog service `Start` fails. For that case only, `XDP_GENERIC_CONSENT=off`
+makes the backend start sessions without asking, as 2.0.1 through 3.1.1 did.
+Then any program that can reach the portal on the session bus can capture the
+screen and send keyboard and pointer input, so use it only where that program
+is the one you intend. The backend logs a warning at startup when it's off.
+Nothing but the exact word `off` turns it off: a typo, `false`, `0` or an empty
+value keeps asking. With no source picker the first output is captured; a
+picker's or a restored choice is used as it stands.
 
 #### Choosing What a Screen Cast Captures
 

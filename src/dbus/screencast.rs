@@ -60,6 +60,12 @@ impl ScreenCastInterface {
         self.source_selection = config;
     }
 
+    /// Replace the Access service read at construction.
+    #[cfg(test)]
+    pub(crate) fn set_access_service(&mut self, service: super::consent::AccessService) {
+        self.access_service = service;
+    }
+
     /// The backends this interface's sessions hold resources in.
     fn session_resources(&self) -> super::SessionResources {
         super::SessionResources::new(
