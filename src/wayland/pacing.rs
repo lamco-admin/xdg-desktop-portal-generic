@@ -35,14 +35,18 @@ pub(super) fn retry_delay(failures: u32) -> Duration {
 }
 
 /// Whether anything takes a capture's frames: The direct channel always does,
-/// and a `PipeWire` stream while it's streaming. A stream that isn't known
-/// counts as taken.
+/// and a `PipeWire` stream while it's streaming and its consumer hasn't paused
+/// or left. A stream that isn't known counts as taken.
 pub(super) fn frames_wanted(
     pipewire: Option<&PipeWireManager>,
     direct_channel: bool,
     node_id: u32,
 ) -> bool {
-    direct_channel || pipewire.and_then(|pipewire| pipewire.is_streaming(node_id)) != Some(false)
+    direct_channel
+        || pipewire.is_none_or(|pipewire| {
+            pipewire.is_streaming(node_id) != Some(false)
+                && pipewire.is_untaken(node_id) != Some(true)
+        })
 }
 
 /// One capture's request schedule.

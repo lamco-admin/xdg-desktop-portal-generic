@@ -40,6 +40,9 @@ pub(super) struct StreamSignals {
     /// rate's.
     pub(super) frame_interval: AtomicU64,
     streaming: AtomicBool,
+    /// The consumer paused or left, which from `PipeWire` 1.6 can leave the
+    /// stream streaming.
+    untaken: AtomicBool,
     waker: OnceLock<Arc<Waker>>,
 }
 
@@ -62,7 +65,19 @@ impl StreamSignals {
     }
 
     pub(super) fn set_streaming(&self, streaming: bool) {
-        if self.streaming.swap(streaming, Ordering::Relaxed) != streaming
+        self.change(&self.streaming, streaming);
+    }
+
+    pub(super) fn is_untaken(&self) -> bool {
+        self.untaken.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_untaken(&self, untaken: bool) {
+        self.change(&self.untaken, untaken);
+    }
+
+    fn change(&self, flag: &AtomicBool, to: bool) {
+        if flag.swap(to, Ordering::Relaxed) != to
             && let Some(waker) = self.waker.get()
         {
             waker.wake();
@@ -97,5 +112,8 @@ mod tests {
         assert!(signals.is_streaming());
         signals.set_streaming(false);
         assert_eq!(wakes(), 1);
+        signals.set_untaken(true);
+        assert_eq!(wakes(), 1);
+        assert!(signals.is_untaken());
     }
 }

@@ -18,6 +18,7 @@
 //! ```
 
 mod damage;
+mod links;
 mod signals;
 pub mod stream;
 
@@ -136,6 +137,8 @@ pub struct PipeWireManager {
     running: Arc<AtomicBool>,
     /// Thread join handle.
     thread_handle: Option<thread::JoinHandle<()>>,
+    /// The thread that follows the streams' links.
+    link_thread: Option<thread::JoinHandle<()>>,
     /// Each stream's negotiation, as capture needs it.
     signals: Signals,
     /// Wakes capture when a stream starts or stops.
@@ -174,12 +177,25 @@ impl PipeWireManager {
             })
             .map_err(|e| PortalError::PipeWire(format!("Failed to spawn PipeWire thread: {e}")))?;
 
+        // A thread of its own, on its own connection, which ends with `running`.
+        // Without it, a consumer that pauses from PipeWire 1.6 on isn't seen.
+        let (link_signals, link_running) = (Arc::clone(&signals), Arc::clone(&running));
+        let link_thread = thread::Builder::new()
+            .name("pipewire-links".to_string())
+            .spawn(move || {
+                if let Err(e) = links::follow(&link_signals, &link_running) {
+                    tracing::warn!(error = %e, "Can't follow the streams' links");
+                }
+            })
+            .map_err(|e| PortalError::PipeWire(format!("Failed to spawn PipeWire thread: {e}")))?;
+
         tracing::info!("PipeWire manager started");
 
         Ok(Self {
             command_tx,
             running,
             thread_handle: Some(thread_handle),
+            link_thread: Some(link_thread),
             signals,
             waker,
             local_ids: None,
@@ -204,6 +220,7 @@ impl PipeWireManager {
             command_tx,
             running: Arc::new(AtomicBool::new(false)),
             thread_handle: None,
+            link_thread: None,
             signals: Signals::default(),
             waker: Arc::default(),
             local_ids: Some(std::sync::atomic::AtomicU32::new(LOCAL_ID_BASE)),
@@ -230,7 +247,14 @@ impl PipeWireManager {
         Some(self.signals.lock().ok()?.get(&node_id)?.is_streaming())
     }
 
-    /// Write a byte to `to` whenever a stream starts or stops.
+    /// Whether stream `node_id` has had a consumer and none takes its frames
+    /// now, as its links tell it. `None` for a stream this manager doesn't
+    /// have.
+    pub fn is_untaken(&self, node_id: u32) -> Option<bool> {
+        Some(self.signals.lock().ok()?.get(&node_id)?.is_untaken())
+    }
+
+    /// Write a byte to `to` whenever a stream starts or stops being taken.
     pub(crate) fn wake_on_stream_changes(&self, to: UnixStream) {
         self.waker.set(to);
     }
@@ -581,6 +605,10 @@ impl Drop for PipeWireManager {
     fn drop(&mut self) {
         self.shutdown();
         if let Some(handle) = self.thread_handle.take() {
+            let _ = handle.join();
+        }
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(handle) = self.link_thread.take() {
             let _ = handle.join();
         }
     }
