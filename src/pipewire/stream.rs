@@ -62,6 +62,9 @@ struct ListenerData {
     /// Whether the stream is running. A buffer queued before that starts no
     /// cycle, so nothing would carry it to the consumer.
     streaming: Rc<Cell<bool>>,
+    /// Set each time the stream starts running, for the newest frame to go out
+    /// again.
+    restarted: Rc<Cell<bool>>,
     /// The meta params, sent again with the buffer params for each format.
     meta_params: Vec<Vec<u8>>,
     resend_cursor: Arc<AtomicBool>,
@@ -200,15 +203,21 @@ pub struct PipeWireVideoStream {
     cursor_sent: Option<u64>,
     /// Damage of frames that never went out, for the next one that does.
     unsent_damage: Damage,
-    /// The newest frame, while the consumer hasn't negotiated its layout or
-    /// has no buffer free for it.
-    held: Option<RawFrame>,
+    /// The newest frame. It's kept after it goes out: A stream that restarts,
+    /// with a new consumer or a new format, sends it again, since a still
+    /// screen brings no other.
+    newest: Option<RawFrame>,
+    /// The newest frame hasn't gone out: The consumer hasn't negotiated its
+    /// layout or has no buffer free for it.
+    pending: bool,
     /// The layout the offered format has.
     offered: Layout,
     /// The layout the consumer negotiated.
     negotiated: Rc<Cell<Option<Layout>>>,
     /// Whether the stream is running.
     streaming: Rc<Cell<bool>>,
+    /// Set when the stream starts running.
+    restarted: Rc<Cell<bool>>,
     /// The highest frame rate offered.
     framerate: u32,
     /// The time between frames the consumer negotiated, in nanoseconds.
@@ -267,51 +276,24 @@ impl PipeWireVideoStream {
         let param_bytes = Self::connect_params(config)?;
         let negotiated = Rc::new(Cell::new(None));
         let streaming = Rc::new(Cell::new(false));
+        let restarted = Rc::new(Cell::new(false));
         let mut params: Vec<_> = param_bytes.iter().map(|bytes| pod_from(bytes)).collect();
 
         let resend_cursor = Arc::new(AtomicBool::new(false));
         let offered_interval = interval_nanos(config.framerate.max(1), 1).unwrap_or(0);
         let frame_interval = Arc::new(AtomicU64::new(offered_interval));
-        let listener = stream
-            .add_local_listener_with_user_data(ListenerData {
+        let listener = Self::listen(
+            &stream,
+            ListenerData {
                 negotiated: Rc::clone(&negotiated),
                 streaming: Rc::clone(&streaming),
+                restarted: Rc::clone(&restarted),
                 meta_params: param_bytes[1..].to_vec(),
                 resend_cursor: Arc::clone(&resend_cursor),
                 frame_interval: Arc::clone(&frame_interval),
                 offered_interval,
-            })
-            .state_changed(|_stream, data, _old, new| {
-                let streaming = matches!(new, pipewire::stream::StreamState::Streaming);
-                data.streaming.set(streaming);
-                if streaming {
-                    data.resend_cursor.store(true, Ordering::Relaxed);
-                }
-            })
-            .param_changed(|stream, data, id, param| {
-                if id != libspa::sys::SPA_PARAM_Format {
-                    return;
-                }
-                let layout = param.and_then(negotiated_layout);
-                data.negotiated.set(layout);
-                if let Some(buffers) = layout.and_then(buffers_pod) {
-                    let mut params: Vec<_> = std::iter::once(&buffers)
-                        .chain(&data.meta_params)
-                        .map(|bytes| pod_from(bytes))
-                        .collect();
-                    if let Err(e) = stream.update_params(&mut params) {
-                        tracing::warn!(error = %e, "Failed to set the buffer params");
-                    }
-                }
-                // No format means the consumer left.
-                let interval = param
-                    .and_then(negotiated_interval)
-                    .unwrap_or(data.offered_interval);
-                data.frame_interval.store(interval, Ordering::Relaxed);
-                tracing::debug!(interval_ns = interval, "Stream frame interval");
-            })
-            .register()
-            .map_err(|e| PortalError::PipeWire(format!("Failed to listen to stream: {e}")))?;
+            },
+        )?;
         // Connect as an output (we produce frames).
         // MAP_BUFFERS: PipeWire allocates the buffers and maps them for us to
         // copy frames into.
@@ -337,7 +319,8 @@ impl PipeWireVideoStream {
             resend_cursor,
             cursor_sent: None,
             unsent_damage: Damage::Whole,
-            held: None,
+            newest: None,
+            pending: false,
             offered: Layout {
                 width: config.width,
                 height: config.height,
@@ -345,12 +328,54 @@ impl PipeWireVideoStream {
             },
             negotiated,
             streaming,
+            restarted,
             framerate: config.framerate,
             frame_interval,
             stream,
             node_id,
             sequence: 0,
         })
+    }
+
+    /// Follow what the stream negotiates and whether it's running.
+    fn listen(
+        stream: &StreamBox<'static>,
+        data: ListenerData,
+    ) -> Result<pipewire::stream::StreamListener<ListenerData>, PortalError> {
+        stream
+            .add_local_listener_with_user_data(data)
+            .state_changed(|_stream, data, _old, new| {
+                let streaming = matches!(new, pipewire::stream::StreamState::Streaming);
+                data.streaming.set(streaming);
+                if streaming {
+                    data.resend_cursor.store(true, Ordering::Relaxed);
+                    data.restarted.set(true);
+                }
+            })
+            .param_changed(|stream, data, id, param| {
+                if id != libspa::sys::SPA_PARAM_Format {
+                    return;
+                }
+                let layout = param.and_then(negotiated_layout);
+                data.negotiated.set(layout);
+                if let Some(buffers) = layout.and_then(buffers_pod) {
+                    let mut params: Vec<_> = std::iter::once(&buffers)
+                        .chain(&data.meta_params)
+                        .map(|bytes| pod_from(bytes))
+                        .collect();
+                    if let Err(e) = stream.update_params(&mut params) {
+                        tracing::warn!(error = %e, "Failed to set the buffer params");
+                    }
+                }
+                // No format means the consumer left.
+                let interval = param
+                    .and_then(negotiated_interval)
+                    .unwrap_or(data.offered_interval);
+                data.frame_interval.store(interval, Ordering::Relaxed);
+                tracing::debug!(interval_ns = interval, "Stream frame interval");
+            })
+            .register()
+            .map_err(|e| PortalError::PipeWire(format!("Failed to listen to stream: {e}")))
     }
 
     /// The params a stream connects with: Its video format, then a meta param
@@ -657,44 +682,52 @@ impl PipeWireVideoStream {
     ///
     /// The stream's format follows the frame's size and pixel order, so a
     /// rotated or resized output renegotiates it. A frame the consumer can't
-    /// take yet, for its format or for want of a free buffer, is held and goes
-    /// out later, unless a newer one replaces it; its damage is
-    /// carried over either way.
+    /// take yet, for its format or for want of a free buffer, goes out later,
+    /// unless a newer one replaces it; its damage is carried over either way.
     pub fn queue_frame(&mut self, frame: RawFrame) -> Result<(), PortalError> {
         if frame.data.is_empty() {
-            // A pointer update goes with the held frame, or on its own.
-            return match &mut self.held {
-                Some(held) => {
-                    held.cursor = frame.cursor;
-                    Ok(())
-                }
-                None => self.send(&frame).map(drop),
+            // The pointer of the newest frame moves on with every update.
+            if let Some(newest) = &mut self.newest {
+                newest.cursor.clone_from(&frame.cursor);
+            }
+            return if self.pending {
+                Ok(())
+            } else {
+                self.send(&frame).map(drop)
             };
         }
         let layout = Layout::of(&frame);
         if layout != self.offered {
             self.offer(layout)?;
         }
-        if let Some(replaced) = self.held.replace(frame) {
+        if let Some(replaced) = self.newest.replace(frame)
+            && self.pending
+        {
             self.unsent_damage
                 .add(&Damage::of_frame(&replaced.damage_regions));
         }
+        self.pending = true;
         self.flush()
     }
 
-    /// Send the held frame if the consumer can take it now.
+    /// Send the newest frame if it's waiting, or the stream restarted, and the
+    /// consumer can take it now.
     pub(super) fn flush(&mut self) -> Result<(), PortalError> {
-        let Some(frame) = self.held.take() else {
+        if self.streaming.get() && self.restarted.replace(false) && self.newest.is_some() {
+            self.pending = true;
+        }
+        if !self.pending {
+            return Ok(());
+        }
+        let Some(frame) = self.newest.take() else {
             return Ok(());
         };
-        match self.send(&frame) {
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                self.held = Some(frame);
-                Ok(())
-            }
-            Err(e) => Err(e),
+        let sent = self.send(&frame);
+        self.newest = Some(frame);
+        if sent? {
+            self.pending = false;
         }
+        Ok(())
     }
 
     /// Offer the format again with another layout.

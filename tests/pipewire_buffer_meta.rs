@@ -377,14 +377,20 @@ async fn a_frame_of_another_shape_reaches_a_consumer_as_it_is() {
     frame.data = [10, 20, 30, 0].repeat((WIDTH * HEIGHT) as usize);
     manager.queue_frame(frame);
 
-    let (seen_tx, seen) = mpsc::channel();
-    let (stop_tx, stop) = mpsc::channel();
-    let consumer = thread::spawn(move || consume_picture(node_id, seen_tx, &stop));
-    let picture = seen.recv_timeout(Duration::from_secs(10));
-    let _ = stop_tx.send(());
-    consumer.join().expect("consumer thread");
+    let consume_one = || {
+        let (seen_tx, seen) = mpsc::channel();
+        let (stop_tx, stop) = mpsc::channel();
+        let consumer = thread::spawn(move || consume_picture(node_id, seen_tx, &stop));
+        let picture = seen.recv_timeout(Duration::from_secs(10));
+        let _ = stop_tx.send(());
+        consumer.join().expect("consumer thread");
+        picture
+    };
 
-    let picture = picture.expect("the frame");
+    let picture = consume_one().expect("the frame");
+    // A consumer that comes later, with nothing new to show, gets it too.
+    let again = consume_one().expect("the frame again");
+    assert_eq!((again.size, &again.bytes), (picture.size, &picture.bytes));
     assert_eq!(picture.size, (HEIGHT, WIDTH));
     assert_eq!(picture.stride, i32::try_from(HEIGHT * 4).expect("stride"));
     assert_eq!(picture.bytes.len(), (WIDTH * HEIGHT * 4) as usize);

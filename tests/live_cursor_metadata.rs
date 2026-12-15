@@ -108,6 +108,9 @@ struct Seen {
     /// The image's size, its bytes that aren't zero and a hash of them all,
     /// when one came. The hash is the same on every output transform.
     image: Option<(u32, u32, usize, u64)>,
+    /// Which run of the stream it came in. A stream that restarts, as for a
+    /// new format, sends the image again.
+    run: u32,
 }
 
 /// The output's transform, from `CURSOR_TRANSFORM`.
@@ -222,8 +225,13 @@ fn consume(node_id: u32, seen: mpsc::Sender<Seen>, stop: &mpsc::Receiver<()>) {
     )
     .expect("consumer stream");
     let _listener = stream
-        .add_local_listener_with_user_data(seen)
-        .process(|stream, seen| {
+        .add_local_listener_with_user_data((seen, 0_u32))
+        .state_changed(|_stream, (_, run), _old, new| {
+            if matches!(new, pipewire::stream::StreamState::Streaming) {
+                *run += 1;
+            }
+        })
+        .process(|stream, (seen, run)| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
             };
@@ -249,6 +257,7 @@ fn consume(node_id: u32, seen: mpsc::Sender<Seen>, stop: &mpsc::Receiver<()>) {
                     position: (position.x, position.y),
                     hotspot: (hotspot.x, hotspot.y),
                     image,
+                    run: *run,
                 }
             });
             let Some(mut cursor) = cursor else {
@@ -400,7 +409,11 @@ fn check(buffers: &[Seen], moves: [(i32, i32); 3], late: bool, tolerance: i32) {
             "a removed pointer is reported as none"
         );
     }
-    let images: Vec<(u32, u32, usize, u64)> = buffers.iter().filter_map(|b| b.image).collect();
+    let sent: Vec<_> = buffers
+        .iter()
+        .filter_map(|b| b.image.map(|image| (b.run, image)))
+        .collect();
+    let images: Vec<(u32, u32, usize, u64)> = sent.iter().map(|&(_, image)| image).collect();
     assert!(!images.is_empty(), "no pointer image");
     assert!(
         images
@@ -410,8 +423,9 @@ fn check(buffers: &[Seen], moves: [(i32, i32); 3], late: bool, tolerance: i32) {
     );
     // Sent only when it changes. A real desktop changes the pointer over panels.
     assert!(
-        images.windows(2).all(|pair| pair[0].3 != pair[1].3),
-        "an unchanged image is resent: {images:?}"
+        sent.windows(2)
+            .all(|pair| pair[0].0 != pair[1].0 || pair[0].1.3 != pair[1].1.3),
+        "an unchanged image is resent: {sent:?}"
     );
     let (width, height, _, _) = images[0];
     assert!(
