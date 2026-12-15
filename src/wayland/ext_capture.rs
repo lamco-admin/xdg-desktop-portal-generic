@@ -169,6 +169,8 @@ pub struct ActiveExtCapture {
     pub pending_presentation_time: Option<Duration>,
     /// When the next frame may be asked for.
     schedule: Schedule,
+    /// Captures that have failed since the last frame.
+    failures: u32,
     /// Whether the session paints the cursor into frames, kept so a restart
     /// asks for the same.
     paint_cursors: bool,
@@ -346,6 +348,7 @@ impl ExtCaptureState {
             capture_started: None,
             pending_presentation_time: None,
             schedule: Schedule::new(Instant::now()),
+            failures: 0,
             paint_cursors,
             output_mode: None,
             cursor_metadata: cursor_mode == CursorMode::Metadata,
@@ -616,6 +619,7 @@ impl ExtCaptureState {
             capture_started: None,
             pending_presentation_time: None,
             schedule: Schedule::new(Instant::now()),
+            failures: 0,
             paint_cursors: true,
             output_mode: None,
             cursor_metadata: false,
@@ -799,6 +803,12 @@ impl ExtCaptureState {
     /// The compositor has finished writing pixel data.
     pub fn on_frame_ready(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
         self.frame_count += 1;
+        if let Some(capture) = self.captures.get_mut(&node_id) {
+            let failed = std::mem::take(&mut capture.failures);
+            if failed > 0 {
+                tracing::info!(node_id, failed, "ext capture delivers frames again");
+            }
+        }
 
         // Measure capture latency
         let capture_latency = self
@@ -997,7 +1007,7 @@ impl ExtCaptureState {
     }
 
     /// Handle the `failed` event from a capture frame.
-    pub fn on_frame_failed(&mut self, node_id: u32, reason: u32, qh: &QueueHandle<WaylandState>) {
+    pub fn on_frame_failed(&mut self, node_id: u32, reason: u32, _qh: &QueueHandle<WaylandState>) {
         if let Some(capture) = self.captures.get_mut(&node_id) {
             if let Some(frame) = capture.pending_frame.take() {
                 frame.destroy();
@@ -1024,7 +1034,23 @@ impl ExtCaptureState {
                 return;
             }
 
-            tracing::warn!(node_id, reason, "ext frame capture failed, retrying");
+            // A change of constraints isn't retried here, and says so below.
+            if reason != 1 {
+                capture.failures = capture.failures.saturating_add(1);
+                capture
+                    .schedule
+                    .hold(Instant::now() + pacing::retry_delay(capture.failures));
+                if capture.failures == 1 {
+                    tracing::warn!(node_id, reason, "ext frame capture failed, retrying");
+                } else {
+                    tracing::debug!(
+                        node_id,
+                        reason,
+                        failures = capture.failures,
+                        "ext frame capture failed"
+                    );
+                }
+            }
 
             // Emit health event for failed frame
             if let Some(health_tx) = &self.health_tx {
@@ -1053,8 +1079,6 @@ impl ExtCaptureState {
                 capture.constraints = BufferConstraints::default();
                 capture.shm_buffer = None;
             }
-        } else {
-            self.request_next_frame(node_id, qh);
         }
     }
 
@@ -1227,6 +1251,7 @@ mod tests {
             capture_started: None,
             pending_presentation_time: None,
             schedule: Schedule::new(Instant::now()),
+            failures: 0,
             paint_cursors: false,
             output_mode: None,
             cursor_metadata: false,

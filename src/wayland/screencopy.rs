@@ -265,6 +265,8 @@ pub struct ActiveCapture {
         Option<tokio::sync::oneshot::Sender<std::result::Result<ScreenshotData, String>>>,
     /// When the next frame may be asked for.
     schedule: Schedule,
+    /// Captures that have failed since the last frame.
+    failures: u32,
     /// Frames delivered for this capture. The first is always a plain
     /// `copy()`, so it arrives at once and whole; later ones may use
     /// `copy_with_damage()` (see [`ScreencopyState::set_copy_with_damage`]).
@@ -577,6 +579,7 @@ impl ScreencopyState {
                 schedule.issued(now, self.min_frame_interval);
                 schedule
             },
+            failures: 0,
             frames_delivered: 0,
             damage_requested: false,
             pending_damage: Vec::new(),
@@ -689,6 +692,7 @@ impl ScreencopyState {
             screenshot_reply: Some(reply),
             capture_started: None,
             schedule: Schedule::new(Instant::now()),
+            failures: 0,
             frames_delivered: 0,
             damage_requested: false,
             pending_damage: Vec::new(),
@@ -919,6 +923,10 @@ impl ScreencopyState {
                 frame.destroy();
             }
             capture.frames_delivered += 1;
+            let failed = std::mem::take(&mut capture.failures);
+            if failed > 0 {
+                tracing::info!(node_id, failed, "Screencopy delivers frames again");
+            }
             let damage_regions = capture.take_damage();
             let claim = std::mem::replace(&mut capture.pending_claim, OrientationClaim::Unknown);
 
@@ -1037,7 +1045,7 @@ impl ScreencopyState {
     ///
     /// The frame capture failed. For regular captures, retry. For screenshots,
     /// send an error through the reply channel.
-    pub fn on_frame_failed(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
+    pub fn on_frame_failed(&mut self, node_id: u32, _qh: &QueueHandle<WaylandState>) {
         if let Some(capture) = self.captures.get_mut(&node_id) {
             if let Some(frame) = capture.pending_frame.take() {
                 frame.destroy();
@@ -1054,7 +1062,19 @@ impl ScreencopyState {
                 return;
             }
 
-            tracing::warn!(node_id, "Screencopy frame failed, retrying");
+            capture.failures = capture.failures.saturating_add(1);
+            capture
+                .schedule
+                .hold(Instant::now() + pacing::retry_delay(capture.failures));
+            if capture.failures == 1 {
+                tracing::warn!(node_id, "Screencopy frame failed, retrying");
+            } else {
+                tracing::debug!(
+                    node_id,
+                    failures = capture.failures,
+                    "Screencopy frame failed"
+                );
+            }
 
             // Emit health event for failed frame
             if let Some(health_tx) = &self.health_tx {
@@ -1064,9 +1084,6 @@ impl ScreencopyState {
                 });
             }
         }
-
-        // Request next frame (retry) for regular captures
-        self.request_next_frame(node_id, qh);
     }
 
     /// The shortest time between two of this stream's capture requests.
@@ -1283,6 +1300,7 @@ mod tests {
             copy_sent: false,
             screenshot_reply: None,
             schedule: Schedule::new(Instant::now()),
+            failures: 0,
             frames_delivered: 0,
             damage_requested: false,
             pending_damage: Vec::new(),

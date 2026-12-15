@@ -24,6 +24,16 @@ pub(super) fn frame_interval(
     floor.max(negotiated.unwrap_or_default())
 }
 
+/// How long to wait before asking again after `failures` captures in a row failed. A
+/// compositor refuses a locked or powered-off output at once, so asking again at once spins.
+pub(super) fn retry_delay(failures: u32) -> Duration {
+    const FIRST: Duration = Duration::from_millis(50);
+    const LONGEST: Duration = Duration::from_secs(1);
+    FIRST
+        .saturating_mul(1 << failures.saturating_sub(1).min(5))
+        .min(LONGEST)
+}
+
 /// One capture's request schedule.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Schedule {
@@ -61,6 +71,12 @@ impl Schedule {
             now + interval
         };
         self.deferred = false;
+    }
+
+    /// Make the next request wait until `due`.
+    pub(super) fn hold(&mut self, due: Instant) {
+        self.due = due;
+        self.deferred = true;
     }
 
     /// Whether a waiting request's time has come.
@@ -115,6 +131,25 @@ mod tests {
 
         assert!(!schedule.try_at(after(start, 10)));
         assert_eq!(schedule.wakeup(), Some(after(start, 100)));
+        assert!(schedule.is_overdue(after(start, 100)));
+    }
+
+    #[test]
+    fn retries_slow_down_to_one_a_second() {
+        assert_eq!(retry_delay(1), Duration::from_millis(50));
+        assert_eq!(retry_delay(2), Duration::from_millis(100));
+        assert_eq!(retry_delay(5), Duration::from_millis(800));
+        assert_eq!(retry_delay(6), Duration::from_secs(1));
+        assert_eq!(retry_delay(u32::MAX), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_held_request_waits_for_its_time() {
+        let start = Instant::now();
+        let mut schedule = Schedule::new(start);
+        schedule.hold(after(start, 100));
+        assert_eq!(schedule.wakeup(), Some(after(start, 100)));
+        assert!(!schedule.is_overdue(after(start, 99)));
         assert!(schedule.is_overdue(after(start, 100)));
     }
 

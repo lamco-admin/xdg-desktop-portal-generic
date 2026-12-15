@@ -33,6 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RawFrame` with a cursor and no `data` is a cursor-only update.
 
 ### Fixed
+- A capture the compositor keeps refusing, as one of a locked or powered-off output is, is asked
+  for again after 50 ms, doubling to once a second, and no longer at the full frame rate with a
+  warning each time. The first failure of a run is a warning and the return of frames is logged.
 
 - **A PipeWire stream keeps going after its consumer pauses or runs it out of buffers.** Frames
   were queued while paused, and then nothing ran the graph again; a consumer that held every buffer
