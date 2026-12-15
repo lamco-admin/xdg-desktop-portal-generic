@@ -5,11 +5,12 @@
 //! libgbm is loaded when first needed, so the portal runs, with shared memory
 //! only, where it isn't installed.
 
+mod feedback;
 mod gbm;
 
 use std::{os::fd::OwnedFd, path::PathBuf};
 
-pub(crate) use self::gbm::GbmDevice;
+pub(crate) use self::{feedback::Feedback, gbm::GbmDevice};
 
 /// `DRM_FORMAT_MOD_LINEAR`.
 #[cfg(test)]

@@ -27,6 +27,9 @@ use wayland_client::{
         wl_shm_pool::WlShmPool,
     },
 };
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+};
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
@@ -38,7 +41,7 @@ use super::{
     lent::LentBuffers,
 };
 use crate::{
-    pipewire::{Lend, PipeWireManager},
+    pipewire::{Lend, Memory, PipeWireManager},
     types::{CursorMode, DamageRect},
     wayland::{
         ScreenshotData,
@@ -264,6 +267,9 @@ pub struct ActiveCapture {
     pub pending_format: Option<BufferFormatInfo>,
     /// Whether we've received `buffer_done` (v3) for the current frame.
     pub buffer_done_received: bool,
+    /// The DRM formats the current frame can be copied into as DMA-BUFs, with
+    /// the size of each (from its `linux_dmabuf` events).
+    dmabuf_formats: Vec<(u32, u32, u32)>,
     /// Whether `frame.copy()` has already been sent for the current frame.
     ///
     /// `zwlr_screencopy_frame_v1` is one-shot: `copy()` may be called exactly
@@ -506,6 +512,15 @@ pub struct ScreencopyState {
     pub frame_tx: Option<std::sync::mpsc::Sender<RawFrame>>,
     /// Reference to the wl_shm global for buffer allocation.
     pub shm: Option<WlShm>,
+    /// The `zwp_linux_dmabuf_v1` global, which turns a dma-buf into a
+    /// `wl_buffer`.
+    pub linux_dmabuf: Option<ZwpLinuxDmabufV1>,
+    /// The compositor's default DMA-BUF feedback object, kept so it goes on
+    /// reporting.
+    pub(super) dmabuf_feedback: Option<ZwpLinuxDmabufFeedbackV1>,
+    /// What the compositor says about the device and modifiers of DMA-BUFs,
+    /// which a frame's `linux_dmabuf` event doesn't.
+    pub(super) feedback: crate::dmabuf::Feedback,
     /// Health event sender for capture metrics.
     pub health_tx: Option<crate::health::HealthSender>,
     /// Minimum wall-clock interval between successive `capture_output`
@@ -600,6 +615,7 @@ impl ScreencopyState {
             pending_frame: Some(frame),
             pending_format: None,
             buffer_done_received: false,
+            dmabuf_formats: Vec::new(),
             copy_sent: false,
             screenshot_reply: None,
             capture_started: None,
@@ -625,6 +641,10 @@ impl ScreencopyState {
         };
 
         self.captures.insert(node_id, capture);
+        // Before version 3 there are no `linux_dmabuf` events to wait for.
+        if self.manager_version < 3 {
+            self.offer_dmabuf(node_id);
+        }
     }
 
     /// Record the mode the captured output has now, as the baseline a later
@@ -725,6 +745,7 @@ impl ScreencopyState {
             pending_frame: Some(frame),
             pending_format: None,
             buffer_done_received: false,
+            dmabuf_formats: Vec::new(),
             copy_sent: false,
             screenshot_reply: Some(reply),
             capture_started: None,
@@ -792,6 +813,59 @@ impl ScreencopyState {
         }
     }
 
+    /// Handle a `linux_dmabuf` event (v3+): The frame can be copied into a
+    /// DMA-BUF of this DRM format and size.
+    pub fn on_frame_dmabuf(&mut self, node_id: u32, format: u32, width: u32, height: u32) {
+        if let Some(capture) = self.captures.get_mut(&node_id) {
+            tracing::debug!(
+                node_id,
+                format = format!("{format:#010x}"),
+                width,
+                height,
+                "Screencopy frame dmabuf format"
+            );
+            capture.dmabuf_formats.push((format, width, height));
+        }
+    }
+
+    /// Tell the stream what the compositor takes as DMA-BUFs, or that it takes
+    /// none, so its consumer can be offered them beside shared memory.
+    fn offer_dmabuf(&self, node_id: u32) {
+        let Some(pipewire) = &self.pipewire else {
+            return;
+        };
+        pipewire.offer_dmabuf(node_id, self.dmabuf_offer(node_id));
+    }
+
+    /// What the compositor takes as DMA-BUFs for a stream's pictures: The
+    /// formats of the frame's `linux_dmabuf` events, with the device and the
+    /// modifiers its feedback names. Not for the direct channel, which reads
+    /// the pixels itself, or for screenshots.
+    fn dmabuf_offer(&self, node_id: u32) -> Option<crate::pipewire::DmabufOffer> {
+        if self.linux_dmabuf.is_none() || self.frame_tx.is_some() || !crate::dmabuf::enabled() {
+            return None;
+        }
+        let capture = self.captures.get(&node_id)?;
+        if capture.screenshot_reply.is_some() {
+            return None;
+        }
+        let device = self.feedback.device()?;
+        let &(_, width, height) = capture.dmabuf_formats.first()?;
+        let formats: Vec<(u32, Vec<u64>)> = capture
+            .dmabuf_formats
+            .iter()
+            .filter(|&&(_, w, h)| (w, h) == (width, height))
+            .map(|&(format, ..)| (format, self.feedback.modifiers_for(format)))
+            .filter(|(_, modifiers)| !modifiers.is_empty())
+            .collect();
+        (!formats.is_empty()).then_some(crate::pipewire::DmabufOffer {
+            width,
+            height,
+            device,
+            formats,
+        })
+    }
+
     /// Handle the `buffer_done` event (v3+).
     ///
     /// All buffer format events have been sent. Allocate the SHM buffer
@@ -799,6 +873,7 @@ impl ScreencopyState {
     pub fn on_frame_buffer_done(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
         if let Some(capture) = self.captures.get_mut(&node_id) {
             capture.buffer_done_received = true;
+            self.offer_dmabuf(node_id);
             self.allocate_and_copy(node_id, qh);
         }
     }
@@ -877,7 +952,7 @@ impl ScreencopyState {
             return;
         }
         let lend = self.lend(node_id);
-        let shm = self.shm.clone();
+        let (shm, dmabuf) = (self.shm.clone(), self.linux_dmabuf.clone());
         let pipewire = self.pipewire.clone();
         let Some(capture) = self.captures.get_mut(&node_id) else {
             return;
@@ -902,16 +977,28 @@ impl ScreencopyState {
                 // lacks needn't be said.
                 let importers = super::lent::Importers {
                     shm: Some(&shm),
-                    dmabuf: None,
+                    dmabuf: dmabuf.as_ref(),
                 };
-                let borrowed =
-                    capture
-                        .lent
-                        .borrow(importers, qh, id, generation, &memory, &buf.format);
+                // A dma-buf goes to the compositor only in a format and size
+                // this frame's events named.
+                let accepted = match &memory {
+                    Memory::Shared(_) => true,
+                    Memory::Dma(buffer) => capture.dmabuf_formats.contains(&(
+                        buffer.fourcc,
+                        buffer.width,
+                        buffer.height,
+                    )),
+                };
+                let borrowed = accepted
+                    .then(|| {
+                        capture
+                            .lent
+                            .borrow(importers, qh, id, generation, &memory, &buf.format)
+                    })
+                    .flatten();
                 if borrowed.is_some() {
                     capture.borrowed = Some(id);
                 } else if let Some(pipewire) = &pipewire {
-                    // A dma-buf: Only ext-image-copy-capture takes those.
                     pipewire.give_back(node_id, id);
                 }
                 borrowed.map(|(buffer, _)| buffer)
@@ -1295,6 +1382,7 @@ impl ScreencopyState {
 
         // Reset per-frame state
         capture.pending_format = None;
+        capture.dmabuf_formats.clear();
         capture.buffer_done_received = false;
         capture.copy_sent = false;
 
@@ -1543,6 +1631,7 @@ mod tests {
             capture_started: None,
             pending_format: None,
             buffer_done_received: false,
+            dmabuf_formats: Vec::new(),
             copy_sent: false,
             screenshot_reply: None,
             schedule: Schedule::new(Instant::now()),

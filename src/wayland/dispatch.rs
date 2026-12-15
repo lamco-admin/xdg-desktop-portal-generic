@@ -34,6 +34,7 @@ use wayland_protocols::{
     wp::{
         linux_dmabuf::zv1::client::{
             zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+            zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
             zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
         },
         pointer_constraints::zv1::client::{
@@ -761,6 +762,41 @@ impl Dispatch<ZwpLinuxDmabufV1, ()> for WaylandState {
     }
 }
 
+impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpLinuxDmabufFeedbackV1,
+        event: <ZwpLinuxDmabufFeedbackV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        use zwp_linux_dmabuf_feedback_v1::Event;
+        let feedback = &mut state.screencopy.feedback;
+        match event {
+            Event::FormatTable { fd, size } => {
+                // The table is a file the compositor wrote and passed on.
+                let mut table = vec![0; size as usize];
+                let read = std::os::unix::fs::FileExt::read_exact_at(
+                    &std::fs::File::from(fd),
+                    &mut table,
+                    0,
+                );
+                match read {
+                    Ok(()) => feedback.set_table(&table),
+                    Err(e) => tracing::debug!(error = %e, "Can't read the DMA-BUF format table"),
+                }
+            }
+            Event::MainDevice { device } => feedback.set_main_device(&device),
+            Event::TrancheTargetDevice { device } => feedback.set_tranche_target(&device),
+            Event::TrancheFormats { indices } => feedback.add_tranche_formats(&indices),
+            Event::Done => feedback.done(),
+            // Tranche flags and ends say nothing the format lists don't.
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<ZwpLinuxBufferParamsV1, ()> for WaylandState {
     fn event(
         _state: &mut Self,
@@ -898,12 +934,15 @@ impl Dispatch<ZwlrScreencopyFrameV1, u32> for WaylandState {
                 );
             }
 
-            zwlr_screencopy_frame_v1::Event::LinuxDmabuf { .. } => {
-                // DMA-BUF format offered — we use SHM for now
-                tracing::trace!(
-                    node_id,
-                    "Screencopy frame dmabuf format offered (ignored, using SHM)"
-                );
+            zwlr_screencopy_frame_v1::Event::LinuxDmabuf {
+                format,
+                width,
+                height,
+            } => {
+                state
+                    .screencopy
+                    .on_frame_dmabuf(node_id, format, width, height);
+                tracing::trace!(node_id, "Screencopy frame dmabuf format offered");
             }
 
             zwlr_screencopy_frame_v1::Event::BufferDone => {

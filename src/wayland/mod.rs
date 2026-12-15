@@ -485,6 +485,11 @@ impl WaylandConnection {
                     version = wayland_client::Proxy::version(&dmabuf),
                     "Bound zwp_linux_dmabuf_v1"
                 );
+                // The device and the modifiers `wlr-screencopy` doesn't name.
+                if wayland_client::Proxy::version(&dmabuf) >= 4 {
+                    state.screencopy.dmabuf_feedback = Some(dmabuf.get_default_feedback(qh, ()));
+                }
+                state.screencopy.linux_dmabuf = Some(dmabuf.clone());
                 state.ext_capture.linux_dmabuf = Some(dmabuf);
             }
             Err(e) => {
