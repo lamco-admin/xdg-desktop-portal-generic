@@ -5,7 +5,7 @@ use crate::types::DamageRect;
 
 /// The changes a buffer reports, in its pixel coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Damage {
+pub(crate) enum Damage {
     /// Anything may have changed.
     Whole,
     /// Only these rectangles changed; none of them means nothing did.
@@ -19,7 +19,7 @@ const MAX_CARRIED: usize = 64;
 impl Damage {
     /// A frame's damage, where an empty list means the whole frame, as in
     /// [`crate::RawFrame::damage_regions`].
-    pub(super) fn of_frame(regions: &[DamageRect]) -> Self {
+    pub(crate) fn of_frame(regions: &[DamageRect]) -> Self {
         if regions.is_empty() {
             Self::Whole
         } else {
@@ -27,12 +27,12 @@ impl Damage {
         }
     }
 
-    pub(super) fn nothing() -> Self {
+    pub(crate) fn nothing() -> Self {
         Self::Regions(Vec::new())
     }
 
     /// Add what `other` changed, for a buffer that stands for both.
-    pub(super) fn add(&mut self, other: &Self) {
+    pub(crate) fn add(&mut self, other: &Self) {
         match (&mut *self, other) {
             (Self::Regions(mine), Self::Regions(theirs))
                 if mine.len() + theirs.len() <= MAX_CARRIED =>
@@ -46,7 +46,7 @@ impl Damage {
     /// The rectangles to write where there's room for `capacity` of them,
     /// inside a `width` by `height` frame. When there are more, the last one is
     /// the bounding box of those that don't fit.
-    pub(super) fn rectangles(&self, width: u32, height: u32, capacity: usize) -> Vec<DamageRect> {
+    pub(crate) fn rectangles(&self, width: u32, height: u32, capacity: usize) -> Vec<DamageRect> {
         if capacity == 0 {
             return Vec::new();
         }

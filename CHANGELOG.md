@@ -26,6 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The compositor writes frames straight into the buffers a `PipeWire` consumer reads.** The
+  stream allocates them as memfds and lends them to capture, so no frame is copied on the way to
+  the consumer; before, each was copied twice. Each lent buffer is told the damage it lacks. A
+  consumer that holds every buffer delays the next capture. Frames are still copied for the direct
+  channel, a consumer on `BGRx` where the compositor writes red first (one that prefers `BGRx`, or that
+  connected before the first frame), and screenshots.
+  `PortalHealthEvent::FrameCaptured` has a new `in_place` field (breaking).
+
 - **A `PipeWire` stream is captured only while its consumer streams.** It was captured from the
   session's start whether or not anything took the frames. Capture now takes one frame at the start,
   so the stream knows its size and pixel order, then runs only while the stream is streaming. It

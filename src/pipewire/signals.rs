@@ -5,10 +5,12 @@ use std::{
     io::Write,
     os::unix::net::UnixStream,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
+
+use super::buffers::BufferPool;
 
 /// Wakes the thread that captures, which otherwise sleeps on its compositor's
 /// socket.
@@ -43,6 +45,7 @@ pub(super) struct StreamSignals {
     /// The consumer paused or left, which from `PipeWire` 1.6 can leave the
     /// stream streaming.
     untaken: AtomicBool,
+    pool: Mutex<BufferPool>,
     waker: OnceLock<Arc<Waker>>,
 }
 
@@ -51,6 +54,21 @@ impl StreamSignals {
         Self {
             frame_interval: AtomicU64::new(frame_interval),
             ..Self::default()
+        }
+    }
+
+    /// The stream's buffers that the consumer isn't holding.
+    pub(super) fn pool(&self) -> MutexGuard<'_, BufferPool> {
+        // Nothing that holds the lock can panic halfway through a change.
+        self.pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Wake capture, which waits for a buffer.
+    pub(super) fn wake_capture(&self) {
+        if let Some(waker) = self.waker.get() {
+            waker.wake();
         }
     }
 

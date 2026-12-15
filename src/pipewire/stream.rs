@@ -9,7 +9,8 @@
 //! stream-creation time.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
     sync::{
         Arc,
@@ -24,7 +25,11 @@ use pipewire::{
     stream::{StreamBox, StreamFlags},
 };
 
-use super::{damage::Damage, signals::StreamSignals};
+use super::{
+    buffers::{BufferLayout, Mapping},
+    damage::Damage,
+    signals::StreamSignals,
+};
 use crate::{
     error::PortalError,
     wayland::{
@@ -45,6 +50,57 @@ const CURSOR_SIDE_MAX: usize = 384;
 /// next change on screen.
 const REPEATS_AFTER_A_WAIT: u8 = 8;
 
+/// The id a buffer was given in `add_buffer`.
+#[expect(unsafe_code, reason = "reading a buffer's user data")]
+fn buffer_id(pw_buffer: *mut pipewire::sys::pw_buffer) -> u64 {
+    // SAFETY: the callbacks and dequeue pass a valid buffer of this stream.
+    unsafe { (*pw_buffer).user_data as usize as u64 }
+}
+
+/// Give a new buffer its memory: A memfd of the negotiated size, which the
+/// consumer maps and capture hands the compositor.
+#[expect(
+    unsafe_code,
+    reason = "a new buffer's data block is set through raw SPA pointers"
+)]
+fn add_buffer(data: &mut ListenerData, pw_buffer: *mut pipewire::sys::pw_buffer) {
+    let Some(layout) = data.negotiated.get() else {
+        return;
+    };
+    let size = u64::from(layout.width) * u64::from(layout.height) * 4;
+    let mapping = match usize::try_from(size)
+        .map_err(|_| PortalError::PipeWire("Stream buffer too large".to_string()))
+        .and_then(Mapping::new)
+    {
+        Ok(mapping) => Arc::new(mapping),
+        Err(e) => {
+            tracing::error!(error = %e, "No memory for a stream buffer");
+            return;
+        }
+    };
+    let Ok(maxsize) = u32::try_from(size) else {
+        return;
+    };
+    // SAFETY: PipeWire passes a valid buffer with the one data block the buffer
+    // param asked for, to be filled in here.
+    unsafe {
+        let spa_buffer = (*pw_buffer).buffer;
+        if spa_buffer.is_null() || (*spa_buffer).n_datas == 0 || (*spa_buffer).datas.is_null() {
+            return;
+        }
+        let block = &mut *(*spa_buffer).datas;
+        block.type_ = libspa::sys::SPA_DATA_MemFd;
+        block.flags = libspa::sys::SPA_DATA_FLAG_READWRITE;
+        block.fd = i64::from(std::os::fd::AsRawFd::as_raw_fd(&mapping.fd()));
+        block.mapoffset = 0;
+        block.maxsize = maxsize;
+        block.data = mapping.data().cast();
+        data.next_id += 1;
+        (*pw_buffer).user_data = data.next_id as usize as *mut libc::c_void;
+    }
+    data.signals.pool().add(data.next_id, mapping);
+}
+
 /// Configuration for creating a PipeWire video stream.
 #[derive(Debug, Clone)]
 pub struct StreamConfig {
@@ -62,7 +118,13 @@ pub struct StreamConfig {
 }
 
 /// What a stream's listener writes to.
+/// The stream's dequeued buffers, by the id each was given when it was added.
+type Dequeued = Rc<RefCell<HashMap<u64, *mut pipewire::sys::pw_buffer>>>;
+
 struct ListenerData {
+    dequeued: Dequeued,
+    /// The id the next added buffer gets.
+    next_id: u64,
     /// The shape and pixel order the consumer negotiated.
     negotiated: Rc<Cell<Option<Layout>>>,
     /// Set each time the stream starts running, for the newest frame to go out
@@ -78,26 +140,16 @@ struct ListenerData {
 }
 
 /// A picture's size and SPA pixel format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Layout {
-    width: u32,
-    height: u32,
-    format: u32,
-}
+type Layout = BufferLayout;
 
-impl Layout {
+impl BufferLayout {
     /// The layout of a frame's own bytes. Screen content is opaque, so the
     /// formats with alpha are offered as the ones that ignore it.
     fn of(frame: &RawFrame) -> Self {
-        let format = if crate::types::wl_shm_format_needs_rb_swap(frame.format_raw) {
-            libspa::sys::SPA_VIDEO_FORMAT_RGBx
-        } else {
-            libspa::sys::SPA_VIDEO_FORMAT_BGRx
-        };
         Self {
             width: frame.width,
             height: frame.height,
-            format,
+            format: spa_format(frame.format_raw),
         }
     }
 
@@ -107,6 +159,15 @@ impl Layout {
     fn takes(self, frame: Self) -> bool {
         (self.width, self.height) == (frame.width, frame.height)
             && (self.format == frame.format || self.format == libspa::sys::SPA_VIDEO_FORMAT_BGRx)
+    }
+}
+
+/// The SPA format whose bytes a `wl_shm` format has, alpha ignored.
+pub(super) fn spa_format(format_raw: u32) -> u32 {
+    if crate::types::wl_shm_format_needs_rb_swap(format_raw) {
+        libspa::sys::SPA_VIDEO_FORMAT_RGBx
+    } else {
+        libspa::sys::SPA_VIDEO_FORMAT_BGRx
     }
 }
 
@@ -162,8 +223,8 @@ fn buffers_pod(layout: Layout) -> Option<Vec<u8>> {
                     Value::Choice(ChoiceValue::Int(Choice(
                         ChoiceFlags::empty(),
                         ChoiceEnum::Flags {
-                            default: (1 << libspa::sys::SPA_DATA_MemFd)
-                                | (1 << libspa::sys::SPA_DATA_MemPtr),
+                            default: 1 << libspa::sys::SPA_DATA_MemFd,
+
                             flags: vec![],
                         },
                     ))),
@@ -223,8 +284,12 @@ pub struct PipeWireVideoStream {
     framerate: u32,
     /// When a graph cycle was last asked for.
     last_cycle: Instant,
+    /// The buffers dequeued and not queued back, lent to capture or free.
+    dequeued: Dequeued,
     /// The newest frame found no buffer free.
     waited: bool,
+    /// Whether a frame has gone in place, to say so once.
+    in_place: bool,
     /// Times the newest frame is still to be sent again.
     repeats: u8,
     /// The negotiated interval and whether the stream is running.
@@ -288,9 +353,12 @@ impl PipeWireVideoStream {
         let resend_cursor = Arc::new(AtomicBool::new(false));
         let offered_interval = interval_nanos(config.framerate.max(1), 1).unwrap_or(0);
         let signals = Arc::new(StreamSignals::new(offered_interval));
+        let dequeued = Dequeued::default();
         let listener = Self::listen(
             &stream,
             ListenerData {
+                dequeued: Rc::clone(&dequeued),
+                next_id: 0,
                 negotiated: Rc::clone(&negotiated),
                 restarted: Rc::clone(&restarted),
                 meta_params: param_bytes[1..].to_vec(),
@@ -300,8 +368,8 @@ impl PipeWireVideoStream {
             },
         )?;
         // Connect as an output (we produce frames).
-        // MAP_BUFFERS: PipeWire allocates the buffers and maps them for us to
-        // copy frames into.
+        // ALLOC_BUFFERS: We give the buffers their memory, so capture can
+        // hand it to the compositor.
         // DRIVER: this stream drives the graph timing (it's a live source).
         // The meta params give every buffer areas for the frame's transform,
         // timestamp, damage and pointer.
@@ -309,7 +377,7 @@ impl PipeWireVideoStream {
             .connect(
                 libspa::utils::Direction::Output,
                 None,
-                StreamFlags::MAP_BUFFERS | StreamFlags::DRIVER,
+                StreamFlags::ALLOC_BUFFERS | StreamFlags::DRIVER,
                 &mut params,
             )
             .map_err(|e| PortalError::PipeWire(format!("Failed to connect stream: {e}")))?;
@@ -341,7 +409,9 @@ impl PipeWireVideoStream {
             restarted,
             framerate: config.framerate,
             last_cycle: Instant::now(),
+            dequeued,
             waited: false,
+            in_place: false,
             repeats: 0,
             signals,
             stream,
@@ -371,6 +441,7 @@ impl PipeWireVideoStream {
                 }
                 let layout = param.and_then(negotiated_layout);
                 data.negotiated.set(layout);
+                data.signals.pool().negotiated(layout);
                 if let Some(buffers) = layout.and_then(buffers_pod) {
                     let mut params: Vec<_> = std::iter::once(&buffers)
                         .chain(&data.meta_params)
@@ -388,6 +459,12 @@ impl PipeWireVideoStream {
                     .frame_interval
                     .store(interval, Ordering::Relaxed);
                 tracing::debug!(interval_ns = interval, "Stream frame interval");
+            })
+            .add_buffer(|_stream, data, pw_buffer| add_buffer(data, pw_buffer))
+            .remove_buffer(|_stream, data, pw_buffer| {
+                let id = buffer_id(pw_buffer);
+                data.signals.pool().remove(id);
+                data.dequeued.borrow_mut().remove(&id);
             })
             .register()
             .map_err(|e| PortalError::PipeWire(format!("Failed to listen to stream: {e}")))
@@ -737,6 +814,10 @@ impl PipeWireVideoStream {
     /// Send the newest frame if it's waiting, or the stream restarted, and the
     /// consumer can take it now.
     pub(super) fn flush(&mut self) -> Result<(), PortalError> {
+        // Capture waits for a buffer, which only a cycle brings back.
+        if self.signals.is_streaming() && self.signals.pool().is_waiting() {
+            self.run_cycle_if_due();
+        }
         if self.signals.is_streaming() && self.restarted.replace(false) && self.newest.is_some() {
             self.pending = true;
         }
@@ -766,12 +847,17 @@ impl PipeWireVideoStream {
             // Only a cycle brings returned buffers back, and nothing queued
             // asks for one: A consumer that held every buffer would otherwise
             // never get another frame.
-            let spacing = Duration::from_nanos(self.signals.frame_interval.load(Ordering::Relaxed));
-            if self.last_cycle.elapsed() >= spacing {
-                self.run_cycle();
-            }
+            self.run_cycle_if_due();
         }
         Ok(())
+    }
+
+    /// [`Self::run_cycle`], at most once a frame interval.
+    fn run_cycle_if_due(&mut self) {
+        let spacing = Duration::from_nanos(self.signals.frame_interval.load(Ordering::Relaxed));
+        if self.last_cycle.elapsed() >= spacing {
+            self.run_cycle();
+        }
     }
 
     /// Ask for a graph cycle, which carries queued buffers to the consumer and
@@ -797,15 +883,69 @@ impl PipeWireVideoStream {
         Ok(())
     }
 
-    /// Put a frame or a pointer update into a free buffer. `Ok(false)` means
+    /// Take back buffers for capture once it has none left. Only then: On
+    /// `PipeWire` 1.6, taking each back as it returns stops them returning
+    /// after a consumer has held them all.
+    pub(super) fn refill(&mut self) {
+        if self.signals.pool().is_empty() {
+            self.collect();
+        }
+    }
+
+    /// Dequeue the buffers the consumer gave back, for capture or a copied
+    /// frame to use.
+    fn collect(&mut self) {
+        loop {
+            // SAFETY: `dequeue_raw_buffer` returns null or a buffer this stream
+            // owns until it's queued again, which only `put` does, taking it
+            // from `dequeued` first; `remove_buffer` takes it from there too.
+            #[expect(
+                unsafe_code,
+                reason = "the raw buffer API is the only way to write a buffer's metadata"
+            )]
+            let pw_buffer = unsafe { self.stream.dequeue_raw_buffer() };
+            if pw_buffer.is_null() {
+                return;
+            }
+            let id = buffer_id(pw_buffer);
+            self.dequeued.borrow_mut().insert(id, pw_buffer);
+            if self.signals.pool().free(id) {
+                self.signals.wake_capture();
+            }
+        }
+    }
+
+    /// Queue a buffer that capture filled, with `frame` saying what's in it.
+    pub(super) fn queue_lent(&mut self, id: u64, frame: &RawFrame) -> Result<(), PortalError> {
+        // Replaced with the rest of the buffers since it was lent.
+        if !self.dequeued.borrow().contains_key(&id) {
+            return Ok(());
+        }
+        // A buffer queued while the stream isn't running may never arrive.
+        if !self.signals.is_streaming() {
+            self.signals.pool().free(id);
+            return Ok(());
+        }
+        // It's newer than any copied frame still waiting.
+        self.newest = None;
+        self.pending = false;
+        self.waited = false;
+        self.repeats = 0;
+        if !std::mem::replace(&mut self.in_place, true) {
+            tracing::debug!(
+                node_id = self.node_id,
+                "The compositor writes into the stream's buffers"
+            );
+        }
+        self.meet_new_consumer();
+        let mut damage = std::mem::replace(&mut self.unsent_damage, Damage::nothing());
+        damage.add(&Damage::of_frame(&frame.damage_regions));
+        self.put(id, frame, Picture::InPlace, &damage)
+    }
+
+    /// Copy a frame or a pointer update into a free buffer. `Ok(false)` means
     /// the consumer can't take it now.
     fn send(&mut self, frame: &RawFrame) -> Result<bool, PortalError> {
-        // A new consumer has neither the cursor image nor the picture.
-        if self.resend_cursor.swap(false, Ordering::Relaxed) {
-            self.cursor_sent = None;
-            self.unsent_damage = Damage::Whole;
-        }
-        let cursor = frame.cursor.as_ref();
         let cursor_only = frame.data.is_empty();
         let Some(negotiated) = self
             .negotiated
@@ -818,33 +958,55 @@ impl PipeWireVideoStream {
         if !cursor_only && !negotiated.takes(layout) {
             return Ok(false);
         }
+        self.collect();
+        let Some(id) = self.signals.pool().take() else {
+            return Ok(false);
+        };
+        self.meet_new_consumer();
         let damage = if cursor_only {
             Damage::nothing()
         } else {
-            let mut damage = self.unsent_damage.clone();
+            let mut damage = std::mem::replace(&mut self.unsent_damage, Damage::nothing());
             damage.add(&Damage::of_frame(&frame.damage_regions));
             damage
         };
+        let picture = if cursor_only {
+            Picture::None
+        } else {
+            Picture::Copied {
+                data: &frame.data,
+                swap_red_and_blue: negotiated.format != layout.format,
+            }
+        };
+        self.put(id, frame, picture, &damage)?;
+        Ok(true)
+    }
 
-        // pipewire-rs's safe `Buffer` gives no way to write a buffer's
-        // metadata, so the buffer is taken and handed back through the raw API.
-        // SAFETY: `dequeue_raw_buffer` returns null or a buffer this stream
-        // owns until `queue_raw_buffer` hands it back, which happens below on
-        // every path that got one.
-        #[expect(
-            unsafe_code,
-            reason = "the raw buffer API is the only way to write a buffer's metadata"
-        )]
-        let pw_buffer = unsafe { self.stream.dequeue_raw_buffer() };
-        if pw_buffer.is_null() {
-            return Ok(false);
+    /// A new consumer has neither the cursor image nor the picture.
+    fn meet_new_consumer(&mut self) {
+        if self.resend_cursor.swap(false, Ordering::Relaxed) {
+            self.cursor_sent = None;
+            self.unsent_damage = Damage::Whole;
         }
+    }
 
+    /// Write a dequeued buffer's picture and metadata and queue it back.
+    fn put(
+        &mut self,
+        id: u64,
+        frame: &RawFrame,
+        picture: Picture<'_>,
+        damage: &Damage,
+    ) -> Result<(), PortalError> {
+        let Some(pw_buffer) = self.dequeued.borrow_mut().remove(&id) else {
+            return Ok(());
+        };
+        let cursor = frame.cursor.as_ref();
         let send_image = cursor.is_some_and(|cursor| self.cursor_sent != Some(cursor.image_serial));
         let header = FrameMeta {
             cursor,
             send_image,
-            damage: &damage,
+            damage,
             ..FrameMeta::new(
                 frame.claim.transform().unwrap_or_default(),
                 self.sequence,
@@ -854,32 +1016,25 @@ impl PipeWireVideoStream {
         self.sequence += 1;
         let filled = fill_buffer(
             pw_buffer,
-            &frame.data,
+            picture,
             frame.width,
             frame.height,
             frame.stride,
-            !cursor_only && negotiated.format != layout.format,
             header,
         );
 
-        // SAFETY: `pw_buffer` was dequeued from this stream above and hasn't
-        // been queued since.
-        #[expect(
-            unsafe_code,
-            reason = "the raw buffer API is the only way to write a buffer's metadata"
-        )]
+        // SAFETY: `pw_buffer` was dequeued from this stream and hasn't been
+        // queued since; it's no longer in `dequeued`. The raw API is the only
+        // way to write a buffer's metadata.
+        #[expect(unsafe_code, reason = "queueing the raw buffer")]
         unsafe {
             self.stream.queue_raw_buffer(pw_buffer);
         }
         self.run_cycle();
-        let image_sent = filled?;
-        if !cursor_only {
-            self.unsent_damage = Damage::nothing();
-        }
-        if image_sent && let Some(cursor) = cursor {
+        if filled? && let Some(cursor) = cursor {
             self.cursor_sent = Some(cursor.image_serial);
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Disconnect and clean up the stream.
@@ -922,7 +1077,21 @@ impl FrameMeta<'_> {
     }
 }
 
-/// Copy a frame into a dequeued buffer's first data block, set its chunk, and
+/// What goes into a buffer besides its metadata.
+#[derive(Clone, Copy)]
+enum Picture<'a> {
+    /// These rows, copied in.
+    Copied {
+        data: &'a [u8],
+        swap_red_and_blue: bool,
+    },
+    /// The compositor wrote the buffer already.
+    InPlace,
+    /// Nothing: A pointer update.
+    None,
+}
+
+/// Fill a dequeued buffer's first data block, set its chunk, and
 /// write `transform` into its `SPA_META_VideoTransform` and `header` into its
 /// `SPA_META_Header` when it has them: a consumer that didn't take a meta param
 /// gets buffers without it. An empty `data` with a pointer is a cursor-only
@@ -934,11 +1103,10 @@ impl FrameMeta<'_> {
 )]
 fn fill_buffer(
     pw_buffer: *mut pipewire::sys::pw_buffer,
-    data: &[u8],
+    picture: Picture<'_>,
     width: u32,
     height: u32,
     stride: u32,
-    swap_red_and_blue: bool,
     header: FrameMeta<'_>,
 ) -> Result<bool, PortalError> {
     // SAFETY: `pw_buffer` is non-null and dequeued, so the `spa_buffer` it
@@ -961,27 +1129,34 @@ fn fill_buffer(
         ));
     }
 
-    // SAFETY: MAP_BUFFERS maps each data block for the CPU: `maxsize` bytes
-    // from `data`, which nothing else touches while the buffer is dequeued.
-    let dest =
-        unsafe { std::slice::from_raw_parts_mut(block.data.cast::<u8>(), block.maxsize as usize) };
-    let cursor_only = data.is_empty() && header.cursor.is_some();
-    if data.len() > dest.len() {
-        // A buffer left from a smaller layout: Nothing usable goes in it.
-        if !block.chunk.is_null() {
-            // SAFETY: a data block's chunk is valid as long as its buffer is.
-            let chunk = unsafe { &mut *block.chunk };
-            chunk.size = 0;
-            chunk.flags = libspa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32;
+    let cursor_only = matches!(picture, Picture::None);
+    if let Picture::Copied {
+        data,
+        swap_red_and_blue,
+    } = picture
+    {
+        // SAFETY: `add_buffer` pointed the block at `maxsize` bytes of its
+        // mapping, which nothing else touches while the buffer is dequeued.
+        let dest = unsafe {
+            std::slice::from_raw_parts_mut(block.data.cast::<u8>(), block.maxsize as usize)
+        };
+        if data.len() > dest.len() {
+            // A buffer left from a smaller layout: Nothing usable goes in it.
+            if !block.chunk.is_null() {
+                // SAFETY: a data block's chunk is valid as long as its buffer is.
+                let chunk = unsafe { &mut *block.chunk };
+                chunk.size = 0;
+                chunk.flags = libspa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32;
+            }
+            return Err(PortalError::PipeWire(
+                "PipeWire buffer is smaller than the frame".to_string(),
+            ));
         }
-        return Err(PortalError::PipeWire(
-            "PipeWire buffer is smaller than the frame".to_string(),
-        ));
-    }
-    let copy_len = data.len();
-    dest[..copy_len].copy_from_slice(&data[..copy_len]);
-    if swap_red_and_blue {
-        crate::types::swap_rb_channels_in_place(&mut dest[..copy_len], width, height, stride);
+        let copy_len = data.len();
+        dest[..copy_len].copy_from_slice(data);
+        if swap_red_and_blue {
+            crate::types::swap_rb_channels_in_place(&mut dest[..copy_len], width, height, stride);
+        }
     }
 
     if !block.chunk.is_null() {

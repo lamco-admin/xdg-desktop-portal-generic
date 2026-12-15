@@ -17,6 +17,7 @@
 //!                                                             └──────────────────────┘
 //! ```
 
+mod buffers;
 mod damage;
 mod links;
 mod signals;
@@ -39,7 +40,14 @@ use pipewire::loop_::Timeout;
 pub use stream::StreamConfig;
 use tokio::sync::oneshot;
 
-use self::signals::{StreamSignals, Waker};
+use self::{
+    buffers::BufferLayout,
+    signals::{StreamSignals, Waker},
+};
+pub(crate) use self::{
+    buffers::{Lend, Mapping},
+    damage::Damage,
+};
 use crate::{
     error::PortalError,
     wayland::{cursor::FrameCursor, screencopy::RawFrame},
@@ -76,6 +84,13 @@ pub enum PipeWireCommand {
     },
     /// Queue a frame into its stream, [`RawFrame::node_id`].
     QueueFrame(Box<RawFrame>),
+    /// Queue a stream buffer that capture filled.
+    QueueLent {
+        /// The buffer's id in the stream.
+        id: u64,
+        /// What's in it; its data is empty.
+        frame: Box<RawFrame>,
+    },
     /// Forget a stream's newest frame.
     DiscardFrame {
         /// PipeWire node ID of the stream.
@@ -109,6 +124,11 @@ impl std::fmt::Debug for PipeWireCommand {
                 .field("height", &frame.height)
                 .field("stride", &frame.stride)
                 .field("format", &frame.format_raw)
+                .finish(),
+            Self::QueueLent { id, frame } => f
+                .debug_struct("QueueLent")
+                .field("node_id", &frame.node_id)
+                .field("id", id)
                 .finish(),
             Self::DiscardFrame { node_id } => f
                 .debug_struct("DiscardFrame")
@@ -268,6 +288,64 @@ impl PipeWireManager {
             .send(PipeWireCommand::DiscardFrame { node_id });
     }
 
+    /// A buffer of stream `node_id` for capture to fill with a frame of
+    /// `width` by `height` pixels in `wl_shm` format `format_raw`, its rows
+    /// `stride` bytes long.
+    pub(crate) fn lend(
+        &self,
+        node_id: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format_raw: u32,
+    ) -> Lend {
+        let Some(signals) = self
+            .signals
+            .lock()
+            .ok()
+            .and_then(|s| s.get(&node_id).cloned())
+        else {
+            return Lend::Copy;
+        };
+        // A buffer queued while the stream isn't running may never arrive.
+        if !signals.is_streaming() {
+            return Lend::Copy;
+        }
+        let layout = BufferLayout {
+            width,
+            height,
+            format: stream::spa_format(format_raw),
+        };
+        signals.pool().lend(layout, stride)
+    }
+
+    /// Queue the lent buffer `id`, filled with `frame`.
+    pub(crate) fn queue_lent(&self, id: u64, frame: RawFrame) {
+        let _ = self.command_tx.send(PipeWireCommand::QueueLent {
+            id,
+            frame: Box::new(frame),
+        });
+    }
+
+    /// Hand back a lent buffer that nothing was captured into.
+    pub(crate) fn give_back(&self, node_id: u32, id: u64) {
+        if let Some(signals) = self
+            .signals
+            .lock()
+            .ok()
+            .and_then(|s| s.get(&node_id).cloned())
+        {
+            signals.pool().free(id);
+        }
+    }
+
+    /// Changes each time stream `node_id`'s buffers are replaced.
+    pub(crate) fn buffer_generation(&self, node_id: u32) -> Option<u64> {
+        let signals = self.signals.lock().ok()?.get(&node_id).cloned()?;
+        let generation = signals.pool().generation();
+        Some(generation)
+    }
+
     /// Whether this manager was made by [`PipeWireManager::detached`].
     pub fn is_detached(&self) -> bool {
         self.local_ids.is_some()
@@ -409,6 +487,15 @@ impl PipeWireManager {
                         }
                     }
 
+                    PipeWireCommand::QueueLent { id, frame } => {
+                        let node_id = frame.node_id;
+                        if let Some(pw_stream) = streams.get_mut(&node_id)
+                            && let Err(e) = pw_stream.queue_lent(id, &frame)
+                        {
+                            tracing::warn!(node_id, error = %e, "Failed to queue a captured buffer");
+                        }
+                    }
+
                     PipeWireCommand::DiscardFrame { node_id } => {
                         if let Some(pw_stream) = streams.get_mut(&node_id) {
                             pw_stream.discard_newest();
@@ -438,8 +525,10 @@ impl PipeWireManager {
                 .loop_()
                 .iterate(Timeout::Finite(Duration::from_millis(10)));
 
-            // Frames held for a format or a free buffer.
+            // Buffers for capture, then frames held for a format or a free
+            // buffer.
             for (node_id, pw_stream) in &mut streams {
+                pw_stream.refill();
                 if let Err(e) = pw_stream.flush() {
                     tracing::warn!(node_id, error = %e, "Failed to queue a held frame");
                 }

@@ -306,15 +306,23 @@ fn consume_picture(node_id: u32, seen: mpsc::Sender<Picture>, stop: &mpsc::Recei
 
 /// An EnumFormat for BGRx or RGBx video of any size and rate.
 fn picture_format() -> Vec<u8> {
+    format_preferring(false)
+}
+
+/// The pixel orders a consumer takes, the preferred one first.
+fn format_preferring(rgbx: bool) -> Vec<u8> {
     let property = |key, value| pod::Property {
         key,
         flags: pod::PropertyFlags::empty(),
         value,
     };
-    let formats = [
+    let mut formats = [
         libspa::sys::SPA_VIDEO_FORMAT_BGRx,
         libspa::sys::SPA_VIDEO_FORMAT_RGBx,
     ];
+    if rgbx {
+        formats.reverse();
+    }
     let mut bytes = Vec::new();
     PodSerializer::serialize(
         std::io::Cursor::new(&mut bytes),
@@ -363,7 +371,12 @@ enum Ask {
 
 /// Connects to `node_id`, sends the first byte of every buffer's picture, and
 /// does what `asked` says until the channel closes.
-fn consume_marks(node_id: u32, marks: mpsc::Sender<u8>, asked: &mpsc::Receiver<Ask>) {
+fn consume_marks(
+    node_id: u32,
+    format: &[u8],
+    marks: mpsc::Sender<u8>,
+    asked: &mpsc::Receiver<Ask>,
+) {
     let mainloop = pipewire::main_loop::MainLoopBox::new(None).expect("main loop");
     let context = pipewire::context::ContextBox::new(mainloop.loop_(), None).expect("context");
     let core = context.connect(None).expect("a running PipeWire daemon");
@@ -406,13 +419,12 @@ fn consume_marks(node_id: u32, marks: mpsc::Sender<u8>, asked: &mpsc::Receiver<A
         })
         .register()
         .expect("listener");
-    let format = picture_format();
     stream
         .connect(
             Direction::Input,
             Some(node_id),
             StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
-            &mut [Pod::from_bytes(&format).expect("format pod")],
+            &mut [Pod::from_bytes(format).expect("format pod")],
         )
         .expect("connect to the portal's stream");
     loop {
@@ -464,7 +476,8 @@ impl Marked {
             .node_id;
         let (mark_tx, marks) = mpsc::channel();
         let (ask, asked) = mpsc::channel();
-        let consumer = thread::spawn(move || consume_marks(node_id, mark_tx, &asked));
+        let consumer =
+            thread::spawn(move || consume_marks(node_id, &picture_format(), mark_tx, &asked));
         Self {
             manager,
             node_id,
@@ -935,7 +948,8 @@ async fn live_compositor_capture_runs_only_while_a_consumer_streams() {
 
     let (mark_tx, marks) = mpsc::channel();
     let (ask, asked) = mpsc::channel();
-    let consumer = thread::spawn(move || consume_marks(node_id, mark_tx, &asked));
+    let consumer =
+        thread::spawn(move || consume_marks(node_id, &picture_format(), mark_tx, &asked));
     let arrives = || marks.recv_timeout(Duration::from_secs(3)).is_ok();
     assert!(arrives(), "a picture when the consumer connects");
 
@@ -958,6 +972,107 @@ async fn live_compositor_capture_runs_only_while_a_consumer_streams() {
     thread::sleep(Duration::from_secs(1));
     assert_eq!(captured(), 0, "captured after the consumer left");
 
+    stop.store(true, Ordering::SeqCst);
+    event_loop.join().expect("event loop");
+}
+
+/// The compositor writes into the consumer's own buffers: Its pixels arrive,
+/// a consumer that keeps every buffer holds capture back, and capture goes on
+/// once they return. The screen has to keep changing.
+#[tokio::test]
+#[ignore = "needs PipeWire and a wlroots compositor"]
+async fn live_compositor_writes_into_the_consumers_buffers() {
+    let mut connection = WaylandConnection::connect().expect("compositor");
+    let (health_tx, mut health) = health_channel();
+    connection.set_health_sender(health_tx);
+    let manager = Arc::new(PipeWireManager::start().expect("PipeWire manager"));
+    let (stop, shared, capture_tx, event_loop) =
+        connection.spawn_event_loop_with_frame_channel(Arc::clone(&manager), None);
+    let output = shared
+        .lock()
+        .expect("state")
+        .sources
+        .first()
+        .cloned()
+        .expect("an output");
+    let node_id = manager
+        .create_stream(StreamConfig {
+            source_id: output.id,
+            width: output.width,
+            height: output.height,
+            framerate: 30,
+            cursor_metadata: false,
+        })
+        .await
+        .expect("portal stream")
+        .node_id;
+    // Frames captured, and how many of them in place.
+    let mut captured = move || {
+        std::iter::from_fn(|| health.try_recv().ok()).fold((0, 0), |(all, in_place), event| {
+            match event {
+                PortalHealthEvent::FrameCaptured { in_place: true, .. } => (all + 1, in_place + 1),
+                PortalHealthEvent::FrameCaptured { .. } => (all + 1, in_place),
+                _ => (all, in_place),
+            }
+        })
+    };
+    capture_tx
+        .send(CaptureCommand::StartCapture {
+            output_global_name: output.id,
+            node_id,
+            width: output.width,
+            height: output.height,
+            cursor_mode: CursorMode::Hidden,
+        })
+        .expect("start capture");
+    // The stream learns the compositor's pixel order from the first frame, so
+    // the consumer comes after it: One already connected keeps the BGRx it
+    // agreed on. It takes red first where it can, which is what a consumer
+    // gets as it is from a compositor that writes that.
+    thread::sleep(Duration::from_millis(500));
+    captured();
+    let (mark_tx, marks) = mpsc::channel();
+    let (ask, asked) = mpsc::channel();
+    let consumer =
+        thread::spawn(move || consume_marks(node_id, &format_preferring(true), mark_tx, &asked));
+
+    // The compositor's background: The same gray in every channel.
+    let first = marks
+        .recv_timeout(Duration::from_secs(3))
+        .expect("a picture");
+    assert!(first > 0, "an empty picture");
+    thread::sleep(Duration::from_secs(1));
+    let (all, in_place) = captured();
+    println!("{all} frames captured, {in_place} in place");
+    assert!(
+        all >= 1 && in_place + 1 >= all,
+        "{in_place} of {all} in place"
+    );
+    assert!(
+        marks.try_iter().all(|mark| mark == first),
+        "a picture unlike the screen"
+    );
+
+    ask.send(Ask::Hold).expect("consumer");
+    thread::sleep(Duration::from_millis(700));
+    captured();
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(captured().0, 0, "captured with every buffer held");
+
+    ask.send(Ask::Release).expect("consumer");
+    let again = marks
+        .recv_timeout(Duration::from_secs(3))
+        .expect("a picture after the buffers return");
+    assert_eq!(again, first);
+    thread::sleep(Duration::from_millis(500));
+    let (all, in_place) = captured();
+    assert!(
+        all >= 1 && in_place + 1 >= all,
+        "{in_place} of {all} in place"
+    );
+
+    drop(ask);
+    consumer.join().expect("consumer thread");
     stop.store(true, Ordering::SeqCst);
     event_loop.join().expect("event loop");
 }

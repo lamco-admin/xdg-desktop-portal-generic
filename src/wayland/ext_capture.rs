@@ -54,11 +54,12 @@ use wayland_protocols::ext::{
 use super::{
     cursor::{CursorCapture, CursorImageKey, CursorSessionKey, FrameCursor},
     dispatch::WaylandState,
+    lent::LentBuffers,
     pacing::{self, Schedule},
     screencopy::{BufferFormatInfo, ShmFrameBuffer, content_age},
 };
 use crate::{
-    pipewire::PipeWireManager,
+    pipewire::{Lend, PipeWireManager},
     types::{CursorMode, DamageRect},
     wayland::ScreenshotData,
 };
@@ -129,6 +130,19 @@ impl BufferConstraints {
     }
 }
 
+/// A finished frame, as the ready handler delivers it.
+struct Finished {
+    data: Vec<u8>,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format_raw: u32,
+    is_screenshot: bool,
+    damage_regions: Vec<DamageRect>,
+    claim: OrientationClaim,
+    borrowed: Option<u64>,
+}
+
 /// State for one active ext-image-copy-capture session.
 pub struct ActiveExtCapture {
     /// The wl_output being captured.
@@ -159,6 +173,14 @@ pub struct ActiveExtCapture {
     /// Nothing takes the stream's frames, so there's no session until
     /// something does.
     idle: bool,
+    /// The stream buffers the compositor writes into.
+    lent: LentBuffers,
+    /// The stream buffer the pending frame goes into.
+    borrowed: Option<u64>,
+    /// The next frame waits for the consumer to give a buffer back.
+    awaiting_buffer: bool,
+    /// The stream's buffer generation when this session began.
+    stream_generation: Option<u64>,
     /// If set, this is a one-shot screenshot capture.
     pub screenshot_reply:
         Option<tokio::sync::oneshot::Sender<std::result::Result<ScreenshotData, String>>>,
@@ -194,14 +216,39 @@ pub struct ActiveExtCapture {
 }
 
 impl ActiveExtCapture {
-    /// Create a frame for the session, attach the buffer and ask for the
-    /// capture.
-    fn send_frame_request(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
+    /// Create a frame for the session, attach a buffer and ask for the
+    /// capture: Into the stream buffer lent, or into memory of our own.
+    fn send_frame_request(
+        &mut self,
+        node_id: u32,
+        lend: Lend,
+        shm: Option<&WlShm>,
+        qh: &QueueHandle<WaylandState>,
+    ) {
         let frame = self.session.create_frame(qh, node_id);
         if let Some(buf) = &mut self.shm_buffer {
-            frame.attach_buffer(&buf.buffer);
-            if let Some((width, height)) = buf.begin_capture() {
-                frame.damage_buffer(0, 0, width, height);
+            if let (
+                Lend::Buffer {
+                    id,
+                    generation,
+                    memory,
+                },
+                Some(shm),
+            ) = (lend, shm)
+            {
+                let (buffer, declare) =
+                    self.lent
+                        .borrow(shm, qh, id, generation, &memory, &buf.format);
+                frame.attach_buffer(&buffer);
+                for rect in declare {
+                    frame.damage_buffer(rect.x, rect.y, rect.width, rect.height);
+                }
+                self.borrowed = Some(id);
+            } else {
+                frame.attach_buffer(&buf.buffer);
+                if let Some((width, height)) = buf.begin_capture() {
+                    frame.damage_buffer(0, 0, width, height);
+                }
             }
             self.capture_started = Some(Instant::now());
             self.pending_presentation_time = None;
@@ -347,6 +394,10 @@ impl ExtCaptureState {
             pending_claim: OrientationClaim::Unknown,
             stopped: false,
             idle: false,
+            lent: LentBuffers::default(),
+            borrowed: None,
+            awaiting_buffer: false,
+            stream_generation: None,
             screenshot_reply: None,
             created_at: Instant::now(),
             timeout_reported: false,
@@ -434,12 +485,10 @@ impl ExtCaptureState {
 
     /// Destroy a capture's frame, cursor session, session and source.
     fn end_session(&mut self, node_id: u32) {
+        self.abandon_frame(node_id);
         let Some(capture) = self.captures.get_mut(&node_id) else {
             return;
         };
-        if let Some(frame) = capture.pending_frame.take() {
-            frame.destroy();
-        }
         capture.pending_damage.clear();
         capture.pending_claim = OrientationClaim::Unknown;
         capture.cursor = None;
@@ -475,6 +524,11 @@ impl ExtCaptureState {
         capture.created_at = Instant::now();
         capture.timeout_reported = false;
         capture.schedule = Schedule::new(Instant::now());
+        capture.awaiting_buffer = false;
+        capture.stream_generation = self
+            .pipewire
+            .as_ref()
+            .and_then(|pipewire| pipewire.buffer_generation(node_id));
         self.attach_cursor(node_id, qh);
     }
 
@@ -498,6 +552,24 @@ impl ExtCaptureState {
             } else if !capture.idle && !wanted && capture.last_content.is_some() {
                 suspend.push(node_id);
             }
+        }
+        let mut renewed = Vec::new();
+        if let Some(pipewire) = &self.pipewire {
+            for (&node_id, capture) in &mut self.captures {
+                if capture.idle || capture.stopped || capture.screenshot_reply.is_some() {
+                    continue;
+                }
+                let generation = pipewire.buffer_generation(node_id);
+                if capture.stream_generation.is_some() && generation != capture.stream_generation {
+                    renewed.push(node_id);
+                }
+                capture.stream_generation = generation;
+            }
+        }
+        for node_id in renewed {
+            // Nothing else writes into new buffers until the screen changes.
+            tracing::debug!(node_id, "New stream buffers: restarting the ext session");
+            self.restart_session(node_id, qh);
         }
         for node_id in suspend {
             tracing::debug!(node_id, "Nothing takes the stream: ending the ext session");
@@ -679,6 +751,10 @@ impl ExtCaptureState {
             pending_claim: OrientationClaim::Unknown,
             stopped: false,
             idle: false,
+            lent: LentBuffers::default(),
+            borrowed: None,
+            awaiting_buffer: false,
+            stream_generation: None,
             screenshot_reply: Some(reply),
             created_at: Instant::now(),
             timeout_reported: false,
@@ -700,6 +776,7 @@ impl ExtCaptureState {
 
     /// Stop capturing an output.
     pub fn stop_capture(&mut self, node_id: u32) {
+        self.abandon_frame(node_id);
         if let Some(mut capture) = self.captures.remove(&node_id) {
             // Destroy pending frame if any
             if let Some(frame) = capture.pending_frame.take() {
@@ -791,13 +868,16 @@ impl ExtCaptureState {
         // was made for the old size, and a session takes one frame at a time: creating the next
         // beside it is the duplicate_frame protocol error, which ends the whole Wayland
         // connection and with it every capture. So it goes first, before its buffer does.
-        if let Some(stale) = capture.pending_frame.take() {
+        if capture.pending_frame.is_some() {
             tracing::debug!(
                 node_id,
                 "Dropping the frame pending under the old constraints"
             );
-            stale.destroy();
         }
+        self.abandon_frame(node_id);
+        let Some(capture) = self.captures.get_mut(&node_id) else {
+            return;
+        };
 
         let Some(format) = capture.constraints.pick_format() else {
             tracing::error!(node_id, "No suitable SHM format in ext capture constraints");
@@ -841,11 +921,7 @@ impl ExtCaptureState {
             }
         }
 
-        capture.send_frame_request(node_id, qh);
-        let interval = self.frame_interval(node_id);
-        if let Some(capture) = self.captures.get_mut(&node_id) {
-            capture.schedule.issued(Instant::now(), interval);
-        }
+        self.request_frame(node_id, qh);
     }
 
     /// Handle a `damage` event from a capture frame.
@@ -864,6 +940,47 @@ impl ExtCaptureState {
                 height,
             });
         }
+    }
+
+    /// Take what the finished frame holds: Its pixels, unless it went into a
+    /// stream buffer, and what the compositor said about it.
+    fn finish_frame(&mut self, node_id: u32) -> Option<Finished> {
+        let capture = self.captures.get_mut(&node_id)?;
+
+        // Destroy the completed frame
+        if let Some(frame) = capture.pending_frame.take() {
+            frame.destroy();
+        }
+        let borrowed = capture.borrowed.take();
+
+        let Some(buf) = &mut capture.shm_buffer else {
+            tracing::error!(node_id, "ext frame ready but no SHM buffer");
+            if let Some(reply) = capture.screenshot_reply.take() {
+                let _ = reply.send(Err("No SHM buffer available".to_string()));
+            }
+            return None;
+        };
+
+        // A lent buffer goes to the consumer as the compositor wrote it.
+        let data = if borrowed.is_none() {
+            buf.capture_finished();
+            buf.read_pixels()
+        } else {
+            Vec::new()
+        };
+        let damage_regions = std::mem::take(&mut capture.pending_damage);
+        capture.lent.captured(borrowed, &damage_regions);
+        Some(Finished {
+            data,
+            width: buf.format.width,
+            height: buf.format.height,
+            stride: buf.format.stride,
+            format_raw: buf.format.format_raw,
+            is_screenshot: capture.screenshot_reply.is_some(),
+            damage_regions,
+            claim: std::mem::replace(&mut capture.pending_claim, OrientationClaim::Unknown),
+            borrowed,
+        })
     }
 
     /// Handle the `ready` event from a capture frame.
@@ -887,44 +1004,19 @@ impl ExtCaptureState {
 
         let presentation_time = self.take_presentation_time(node_id);
 
-        let (data, width, height, stride, format_raw, is_screenshot, damage_regions, claim) = {
-            let Some(capture) = self.captures.get_mut(&node_id) else {
-                return;
-            };
-
-            // Destroy the completed frame
-            if let Some(frame) = capture.pending_frame.take() {
-                frame.destroy();
-            }
-
-            let Some(buf) = &mut capture.shm_buffer else {
-                tracing::error!(node_id, "ext frame ready but no SHM buffer");
-                if let Some(reply) = capture.screenshot_reply.take() {
-                    let _ = reply.send(Err("No SHM buffer available".to_string()));
-                }
-                return;
-            };
-
-            buf.capture_finished();
-            let data = buf.read_pixels();
-            let width = buf.format.width;
-            let height = buf.format.height;
-            let stride = buf.format.stride;
-            let format_raw = buf.format.format_raw;
-            let is_screenshot = capture.screenshot_reply.is_some();
-            let damage_regions = std::mem::take(&mut capture.pending_damage);
-            let claim = std::mem::replace(&mut capture.pending_claim, OrientationClaim::Unknown);
-
-            (
-                data,
-                width,
-                height,
-                stride,
-                format_raw,
-                is_screenshot,
-                damage_regions,
-                claim,
-            )
+        let Some(Finished {
+            data,
+            width,
+            height,
+            stride,
+            format_raw,
+            is_screenshot,
+            damage_regions,
+            claim,
+            borrowed,
+        }) = self.finish_frame(node_id)
+        else {
+            return;
         };
 
         if is_screenshot {
@@ -962,7 +1054,7 @@ impl ExtCaptureState {
 
             let cursor = self.content_cursor(node_id, claim, width, height, format_raw);
 
-            self.deliver(super::screencopy::RawFrame {
+            let captured = super::screencopy::RawFrame {
                 node_id,
                 data,
                 width,
@@ -973,7 +1065,11 @@ impl ExtCaptureState {
                 claim,
                 presentation_time,
                 cursor,
-            });
+            };
+            match (borrowed, &self.pipewire) {
+                (Some(id), Some(pipewire)) => pipewire.queue_lent(id, captured),
+                _ => self.deliver(captured),
+            }
 
             self.report_frame(
                 node_id,
@@ -981,6 +1077,7 @@ impl ExtCaptureState {
                 presentation_time,
                 (width * height * 4) as usize,
                 damage_region_count,
+                borrowed.is_some(),
             );
 
             self.request_next_frame(node_id, qh);
@@ -1043,6 +1140,7 @@ impl ExtCaptureState {
         presentation_time: Option<Duration>,
         frame_size_bytes: usize,
         damage_region_count: u32,
+        in_place: bool,
     ) {
         let content_age = content_age(presentation_time);
         if let Some(health_tx) = &self.health_tx {
@@ -1054,6 +1152,7 @@ impl ExtCaptureState {
                 frame_size_bytes,
                 frame_number: self.frame_count,
                 damage_region_count,
+                in_place,
             });
         }
     }
@@ -1076,10 +1175,8 @@ impl ExtCaptureState {
 
     /// Handle the `failed` event from a capture frame.
     pub fn on_frame_failed(&mut self, node_id: u32, reason: u32, _qh: &QueueHandle<WaylandState>) {
+        self.abandon_frame(node_id);
         if let Some(capture) = self.captures.get_mut(&node_id) {
-            if let Some(frame) = capture.pending_frame.take() {
-                frame.destroy();
-            }
             // The failed frame's buffer was never read; any damage regions
             // that arrived for it are moot. The retry's own capture() will
             // get a fresh damage sequence relative to the last frame we
@@ -1227,23 +1324,72 @@ impl ExtCaptureState {
     /// or from `pump_paced_requests` once a deferred capture's pacing
     /// interval has elapsed.
     fn issue_next_frame_request(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
+        if self.captures.get(&node_id).is_none_or(|c| c.stopped) {
+            return;
+        }
+        // One frame at a time (see `allocate_and_capture`): nothing may still be
+        // pending here, and if something is, it must not be left for the
+        // compositor to find.
+        self.abandon_frame(node_id);
+        self.request_frame(node_id, qh);
+    }
+
+    /// Ask the compositor for a frame, into a stream buffer when it can write
+    /// one, and note when the next may go. With no buffer free, the request
+    /// waits for one.
+    fn request_frame(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
         let interval = self.frame_interval(node_id);
+        let lend = self.lend(node_id);
+        let shm = self.shm.clone();
         let Some(capture) = self.captures.get_mut(&node_id) else {
             return;
         };
-
-        if capture.stopped {
+        capture.awaiting_buffer = matches!(lend, Lend::Wait);
+        if capture.awaiting_buffer {
             return;
         }
-
-        // One frame at a time (see `allocate_and_capture`): nothing may still be pending here,
-        // and if something is, it must not be left for the compositor to find.
-        if let Some(stale) = capture.pending_frame.take() {
-            stale.destroy();
-        }
-
-        capture.send_frame_request(node_id, qh);
+        capture.send_frame_request(node_id, lend, shm.as_ref(), qh);
         capture.schedule.issued(Instant::now(), interval);
+    }
+
+    /// Where the next frame goes. Screenshots and the direct channel take
+    /// theirs from memory of our own.
+    fn lend(&self, node_id: u32) -> Lend {
+        let (Some(pipewire), None) = (&self.pipewire, &self.frame_tx) else {
+            return Lend::Copy;
+        };
+        let Some(format) = self
+            .captures
+            .get(&node_id)
+            .filter(|c| c.screenshot_reply.is_none())
+            .and_then(|c| c.shm_buffer.as_ref())
+            .map(|buf| buf.format)
+        else {
+            return Lend::Copy;
+        };
+        pipewire.lend(
+            node_id,
+            format.width,
+            format.height,
+            format.stride,
+            format.format_raw,
+        )
+    }
+
+    /// Drop the pending frame and hand back the buffer it was to fill.
+    fn abandon_frame(&mut self, node_id: u32) {
+        let Some(capture) = self.captures.get_mut(&node_id) else {
+            return;
+        };
+        if let Some(frame) = capture.pending_frame.take() {
+            frame.destroy();
+        }
+        if let Some(id) = capture.borrowed.take() {
+            capture.lent.spoiled(id);
+            if let Some(pipewire) = &self.pipewire {
+                pipewire.give_back(node_id, id);
+            }
+        }
     }
 
     /// Issue deferred frame requests whose pacing interval has elapsed.
@@ -1266,7 +1412,9 @@ impl ExtCaptureState {
         let due: Vec<u32> = self
             .captures
             .iter()
-            .filter(|(_, c)| c.held_back_by_pacing() && c.schedule.is_overdue(now))
+            .filter(|(_, c)| {
+                c.held_back_by_pacing() && (c.awaiting_buffer || c.schedule.is_overdue(now))
+            })
             .map(|(&id, _)| id)
             .collect();
         for node_id in due {
@@ -1318,6 +1466,10 @@ mod tests {
             pending_claim: OrientationClaim::Unknown,
             stopped: false,
             idle: false,
+            lent: LentBuffers::default(),
+            borrowed: None,
+            awaiting_buffer: false,
+            stream_generation: None,
             screenshot_reply: None,
             created_at: Instant::now(),
             timeout_reported: false,

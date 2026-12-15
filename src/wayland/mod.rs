@@ -18,6 +18,7 @@ pub mod dispatch;
 pub mod ext_capture;
 pub mod globals;
 pub mod input_capture;
+mod lent;
 mod pacing;
 pub mod screencopy;
 pub mod transient_output;

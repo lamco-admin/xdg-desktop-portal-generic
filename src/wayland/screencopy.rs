@@ -32,9 +32,9 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 
-use super::dispatch::WaylandState;
+use super::{dispatch::WaylandState, lent::LentBuffers};
 use crate::{
-    pipewire::PipeWireManager,
+    pipewire::{Lend, PipeWireManager},
     types::{CursorMode, DamageRect},
     wayland::{
         ScreenshotData,
@@ -65,7 +65,7 @@ pub struct ShmFrameBuffer {
     /// The Wayland buffer object.
     pub buffer: WlBuffer,
     /// The SHM pool (kept alive to prevent the buffer from being invalidated).
-    _pool: WlShmPool,
+    pool: WlShmPool,
     /// The mmap'd pointer for reading pixel data.
     mmap_ptr: *mut libc::c_void,
     /// Size of the mmap'd region in bytes.
@@ -161,7 +161,7 @@ impl ShmFrameBuffer {
 
         Ok(Self {
             buffer,
-            _pool: pool,
+            pool,
             mmap_ptr,
             mmap_size: size,
             format: *format,
@@ -220,6 +220,8 @@ impl Drop for ShmFrameBuffer {
             }
         }
         self.buffer.destroy();
+        // Left alone, the compositor keeps the pool's memory mapped.
+        self.pool.destroy();
     }
 }
 
@@ -227,6 +229,19 @@ impl Drop for ShmFrameBuffer {
 /// Uses high range to avoid collision with PipeWire node IDs.
 static SCREENSHOT_ID_COUNTER: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0x8000_0000);
+
+/// A finished frame, as the ready handler delivers it.
+struct Finished {
+    data: Vec<u8>,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format_raw: u32,
+    is_screenshot: bool,
+    damage_regions: Vec<DamageRect>,
+    claim: OrientationClaim,
+    borrowed: Option<u64>,
+}
 
 /// State for one active screen capture (output → PipeWire stream).
 pub struct ActiveCapture {
@@ -267,6 +282,16 @@ pub struct ActiveCapture {
     schedule: Schedule,
     /// Nothing takes the stream's frames, so none is asked for.
     idle: bool,
+    /// The stream buffers the compositor copies into.
+    lent: LentBuffers,
+    /// The stream buffer the pending frame is copied into.
+    borrowed: Option<u64>,
+    /// The pending frame waits for the consumer to give a buffer back.
+    awaiting_buffer: bool,
+    /// The stream's buffer generation the capture last saw.
+    stream_generation: Option<u64>,
+    /// The pending frame's format differs from the last one's.
+    format_changed: bool,
     /// Captures that have failed since the last frame.
     failures: u32,
     /// Frames delivered for this capture. The first is always a plain
@@ -583,6 +608,11 @@ impl ScreencopyState {
             },
             failures: 0,
             idle: false,
+            lent: LentBuffers::default(),
+            borrowed: None,
+            awaiting_buffer: false,
+            stream_generation: None,
+            format_changed: false,
             frames_delivered: 0,
             damage_requested: false,
             pending_damage: Vec::new(),
@@ -637,11 +667,10 @@ impl ScreencopyState {
             let Some(capture) = self.captures.get_mut(&node_id) else {
                 continue;
             };
-            let Some(frame) = capture.pending_frame.take() else {
+            if capture.pending_frame.is_none() {
                 // No frame outstanding: the next request is already the new size's.
                 continue;
-            };
-            frame.destroy();
+            }
             capture.pending_damage.clear();
             capture.pending_claim = OrientationClaim::Unknown;
             tracing::info!(
@@ -651,6 +680,7 @@ impl ScreencopyState {
                 height,
                 "Output mode changed: asking for a new screencopy frame at once"
             );
+            self.abandon_frame(node_id);
             self.issue_next_frame_request(node_id, qh);
         }
     }
@@ -697,6 +727,11 @@ impl ScreencopyState {
             schedule: Schedule::new(Instant::now()),
             failures: 0,
             idle: false,
+            lent: LentBuffers::default(),
+            borrowed: None,
+            awaiting_buffer: false,
+            stream_generation: None,
+            format_changed: false,
             frames_delivered: 0,
             damage_requested: false,
             pending_damage: Vec::new(),
@@ -709,6 +744,7 @@ impl ScreencopyState {
 
     /// Stop capturing an output.
     pub fn stop_capture(&mut self, node_id: u32) {
+        self.abandon_frame(node_id);
         if let Some(mut capture) = self.captures.remove(&node_id) {
             // Destroy the pending frame if any
             if let Some(frame) = capture.pending_frame.take() {
@@ -772,7 +808,6 @@ impl ScreencopyState {
             return;
         };
         let shm = shm.clone();
-        let damage_available = self.manager_version >= 2 && !self.plain_copy_only;
 
         let Some(capture) = self.captures.get_mut(&node_id) else {
             return;
@@ -814,35 +849,120 @@ impl ScreencopyState {
             }
         }
 
-        // Copy: tell the compositor to write into our buffer.
-        // Guard against re-issuing `copy()` on a frame object that already
-        // received one. The wlr-screencopy state machine permits multiple
-        // `buffer` events per frame (SHM format enumeration on v1/v2 where
-        // there's no `buffer_done` to delimit), so this handler can be
-        // entered repeatedly; the protocol only allows ONE `copy()` per
-        // frame object.
-        if capture.copy_sent {
+        capture.format_changed = needs_new_buffer;
+        self.copy_frame(node_id, qh);
+    }
+
+    /// Ask the compositor to copy the pending frame: Into a stream buffer when
+    /// it can write one, or into memory of our own. With no buffer free, the
+    /// frame waits for one.
+    ///
+    /// Guard against re-issuing `copy()` on a frame object that already
+    /// received one. The wlr-screencopy state machine permits multiple `buffer`
+    /// events per frame (SHM format enumeration on v1/v2 where there's no
+    /// `buffer_done` to delimit), so this can be entered repeatedly; the
+    /// protocol only allows ONE `copy()` per frame object.
+    fn copy_frame(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
+        let damage_available = self.manager_version >= 2 && !self.plain_copy_only;
+        if self
+            .captures
+            .get(&node_id)
+            .is_none_or(|c| c.copy_sent || c.pending_frame.is_none() || c.shm_buffer.is_none())
+        {
             return;
         }
-        if let (Some(frame), Some(buf)) = (&capture.pending_frame, &capture.shm_buffer) {
-            capture.capture_started = Some(std::time::Instant::now());
-            let with_damage = wants_damage(
-                damage_available,
-                capture.frames_delivered,
-                capture.screenshot_reply.is_some(),
-                needs_new_buffer,
-            );
-            capture.damage_requested = with_damage;
-            capture.pending_damage.clear();
-            // `flags` comes after the copy and before `ready`, once per frame.
-            capture.pending_claim = OrientationClaim::Unknown;
-            if with_damage {
-                frame.copy_with_damage(&buf.buffer);
-            } else {
-                frame.copy(&buf.buffer);
+        let lend = self.lend(node_id);
+        let shm = self.shm.clone();
+        let Some(capture) = self.captures.get_mut(&node_id) else {
+            return;
+        };
+        capture.awaiting_buffer = matches!(lend, Lend::Wait);
+        if capture.awaiting_buffer {
+            return;
+        }
+        let (Some(frame), Some(buf)) = (&capture.pending_frame, &capture.shm_buffer) else {
+            return;
+        };
+        let lent = match (lend, shm) {
+            (
+                Lend::Buffer {
+                    id,
+                    generation,
+                    memory,
+                },
+                Some(shm),
+            ) => {
+                capture.borrowed = Some(id);
+                // wlr-screencopy copies the whole frame, so what the buffer
+                // lacks needn't be said.
+                Some(
+                    capture
+                        .lent
+                        .borrow(&shm, qh, id, generation, &memory, &buf.format)
+                        .0,
+                )
             }
-            capture.copy_sent = true;
-            tracing::trace!(node_id, with_damage, "Sent frame copy to compositor");
+            _ => None,
+        };
+        let target = lent.as_ref().unwrap_or(&buf.buffer);
+        capture.capture_started = Some(std::time::Instant::now());
+        let with_damage = wants_damage(
+            damage_available,
+            capture.frames_delivered,
+            capture.screenshot_reply.is_some(),
+            capture.format_changed,
+        );
+        capture.damage_requested = with_damage;
+        capture.pending_damage.clear();
+        // `flags` comes after the copy and before `ready`, once per frame.
+        capture.pending_claim = OrientationClaim::Unknown;
+        if with_damage {
+            frame.copy_with_damage(target);
+        } else {
+            frame.copy(target);
+        }
+        capture.copy_sent = true;
+        tracing::trace!(node_id, with_damage, "Sent frame copy to compositor");
+    }
+
+    /// Where the pending frame goes. Screenshots and the direct channel take
+    /// theirs from memory of our own.
+    fn lend(&self, node_id: u32) -> Lend {
+        let (Some(pipewire), None) = (&self.pipewire, &self.frame_tx) else {
+            return Lend::Copy;
+        };
+        let Some(format) = self
+            .captures
+            .get(&node_id)
+            .filter(|c| c.screenshot_reply.is_none())
+            .and_then(|c| c.shm_buffer.as_ref())
+            .map(|buf| buf.format)
+        else {
+            return Lend::Copy;
+        };
+        pipewire.lend(
+            node_id,
+            format.width,
+            format.height,
+            format.stride,
+            format.format_raw,
+        )
+    }
+
+    /// Drop the pending frame and hand back the buffer it was to fill.
+    fn abandon_frame(&mut self, node_id: u32) {
+        let Some(capture) = self.captures.get_mut(&node_id) else {
+            return;
+        };
+        capture.awaiting_buffer = false;
+        if let Some(frame) = capture.pending_frame.take() {
+            frame.destroy();
+        }
+        if let Some(id) = capture.borrowed.take() {
+            capture.lent.spoiled(id);
+            if let Some(pipewire) = &self.pipewire {
+                pipewire.give_back(node_id, id);
+            }
         }
     }
 
@@ -887,6 +1007,54 @@ impl ScreencopyState {
         }
     }
 
+    /// Take what the finished frame holds: Its pixels, unless it went into a
+    /// stream buffer, and what the compositor said about it.
+    fn finish_frame(&mut self, node_id: u32) -> Option<Finished> {
+        let capture = self.captures.get_mut(&node_id)?;
+
+        // Destroy the completed frame
+        if let Some(frame) = capture.pending_frame.take() {
+            frame.destroy();
+        }
+        capture.frames_delivered += 1;
+        let failed = std::mem::take(&mut capture.failures);
+        if failed > 0 {
+            tracing::info!(node_id, failed, "Screencopy delivers frames again");
+        }
+        let damage_regions = capture.take_damage();
+        let claim = std::mem::replace(&mut capture.pending_claim, OrientationClaim::Unknown);
+
+        let borrowed = capture.borrowed.take();
+        capture.lent.captured(borrowed, &damage_regions);
+
+        let Some(buf) = &capture.shm_buffer else {
+            tracing::error!(node_id, "Frame ready but no SHM buffer");
+            // If this was a screenshot, send error through reply
+            if let Some(reply) = capture.screenshot_reply.take() {
+                let _ = reply.send(Err("No SHM buffer available".to_string()));
+            }
+            return None;
+        };
+
+        // A lent buffer goes to the consumer as the compositor wrote it.
+        let data = if borrowed.is_none() {
+            buf.read_pixels()
+        } else {
+            Vec::new()
+        };
+        Some(Finished {
+            data,
+            width: buf.format.width,
+            height: buf.format.height,
+            stride: buf.format.stride,
+            format_raw: buf.format.format_raw,
+            is_screenshot: capture.screenshot_reply.is_some(),
+            damage_regions,
+            claim,
+            borrowed,
+        })
+    }
+
     /// Handle the `ready` event from a screencopy frame.
     ///
     /// The compositor has finished writing pixel data. Read from SHM,
@@ -916,50 +1084,19 @@ impl ScreencopyState {
                 "Screencopy frame ready"
             );
         }
-        // Read pixel data from the SHM buffer
-        let (data, width, height, stride, format_raw, is_screenshot, damage_regions, claim) = {
-            let Some(capture) = self.captures.get_mut(&node_id) else {
-                return;
-            };
-
-            // Destroy the completed frame
-            if let Some(frame) = capture.pending_frame.take() {
-                frame.destroy();
-            }
-            capture.frames_delivered += 1;
-            let failed = std::mem::take(&mut capture.failures);
-            if failed > 0 {
-                tracing::info!(node_id, failed, "Screencopy delivers frames again");
-            }
-            let damage_regions = capture.take_damage();
-            let claim = std::mem::replace(&mut capture.pending_claim, OrientationClaim::Unknown);
-
-            let Some(buf) = &capture.shm_buffer else {
-                tracing::error!(node_id, "Frame ready but no SHM buffer");
-                // If this was a screenshot, send error through reply
-                if let Some(reply) = capture.screenshot_reply.take() {
-                    let _ = reply.send(Err("No SHM buffer available".to_string()));
-                }
-                return;
-            };
-
-            let data = buf.read_pixels();
-            let width = buf.format.width;
-            let height = buf.format.height;
-            let stride = buf.format.stride;
-            let format_raw = buf.format.format_raw;
-            let is_screenshot = capture.screenshot_reply.is_some();
-
-            (
-                data,
-                width,
-                height,
-                stride,
-                format_raw,
-                is_screenshot,
-                damage_regions,
-                claim,
-            )
+        let Some(Finished {
+            data,
+            width,
+            height,
+            stride,
+            format_raw,
+            is_screenshot,
+            damage_regions,
+            claim,
+            borrowed,
+        }) = self.finish_frame(node_id)
+        else {
+            return;
         };
 
         if is_screenshot {
@@ -981,7 +1118,7 @@ impl ScreencopyState {
             // Zero damage boxes is a whole-frame update, counted as one.
             let damage_region_count =
                 u32::try_from(damage_regions.len().max(1)).unwrap_or(u32::MAX);
-            self.deliver(RawFrame {
+            let captured = RawFrame {
                 node_id,
                 data,
                 width,
@@ -992,7 +1129,11 @@ impl ScreencopyState {
                 claim,
                 presentation_time,
                 cursor: None,
-            });
+            };
+            match (borrowed, &self.pipewire) {
+                (Some(id), Some(pipewire)) => pipewire.queue_lent(id, captured),
+                _ => self.deliver(captured),
+            }
 
             self.report_frame(
                 node_id,
@@ -1000,6 +1141,7 @@ impl ScreencopyState {
                 presentation_time,
                 (width * height * 4) as usize, // RGBA
                 damage_region_count,
+                borrowed.is_some(),
             );
 
             self.request_next_frame(node_id, qh);
@@ -1032,6 +1174,7 @@ impl ScreencopyState {
         presentation_time: Option<std::time::Duration>,
         frame_size_bytes: usize,
         damage_region_count: u32,
+        in_place: bool,
     ) {
         if let Some(health_tx) = &self.health_tx {
             let _ = health_tx.try_send(crate::health::PortalHealthEvent::FrameCaptured {
@@ -1041,6 +1184,7 @@ impl ScreencopyState {
                 frame_size_bytes,
                 frame_number: self.frame_count,
                 damage_region_count,
+                in_place,
             });
         }
     }
@@ -1050,11 +1194,8 @@ impl ScreencopyState {
     /// The frame capture failed. For regular captures, retry. For screenshots,
     /// send an error through the reply channel.
     pub fn on_frame_failed(&mut self, node_id: u32, _qh: &QueueHandle<WaylandState>) {
+        self.abandon_frame(node_id);
         if let Some(capture) = self.captures.get_mut(&node_id) {
-            if let Some(frame) = capture.pending_frame.take() {
-                frame.destroy();
-            }
-
             // For screenshots, send error and remove
             if capture.screenshot_reply.is_some() {
                 if let Some(mut capture) = self.captures.remove(&node_id)
@@ -1159,12 +1300,32 @@ impl ScreencopyState {
                 suspend.push(node_id);
             }
         }
+        let mut renew = Vec::new();
+        if let Some(pipewire) = &self.pipewire {
+            for (&node_id, capture) in &mut self.captures {
+                if capture.idle || capture.screenshot_reply.is_some() {
+                    continue;
+                }
+                let generation = pipewire.buffer_generation(node_id);
+                if capture.stream_generation.is_some() && generation != capture.stream_generation {
+                    renew.push(node_id);
+                }
+                capture.stream_generation = generation;
+            }
+        }
+        for node_id in renew {
+            // Nothing else writes into new buffers until the screen changes.
+            tracing::debug!(node_id, "New stream buffers: asking for a whole frame");
+            self.abandon_frame(node_id);
+            if let Some(capture) = self.captures.get_mut(&node_id) {
+                capture.frames_delivered = 0;
+            }
+            self.issue_next_frame_request(node_id, qh);
+        }
         for node_id in suspend {
             tracing::debug!(node_id, "Nothing takes the stream: asking for no frames");
+            self.abandon_frame(node_id);
             if let Some(capture) = self.captures.get_mut(&node_id) {
-                if let Some(frame) = capture.pending_frame.take() {
-                    frame.destroy();
-                }
                 capture.pending_damage.clear();
                 capture.pending_claim = OrientationClaim::Unknown;
                 capture.idle = true;
@@ -1190,6 +1351,15 @@ impl ScreencopyState {
     /// again. The event loop calls this periodically so paced captures
     /// still make progress.
     pub fn pump_paced_requests(&mut self, qh: &QueueHandle<WaylandState>) {
+        let waiting: Vec<u32> = self
+            .captures
+            .iter()
+            .filter(|(_, c)| c.awaiting_buffer && !c.idle)
+            .map(|(&id, _)| id)
+            .collect();
+        for node_id in waiting {
+            self.copy_frame(node_id, qh);
+        }
         let now = Instant::now();
         let due: Vec<u32> = self
             .captures
@@ -1352,6 +1522,11 @@ mod tests {
             schedule: Schedule::new(Instant::now()),
             failures: 0,
             idle: false,
+            lent: LentBuffers::default(),
+            borrowed: None,
+            awaiting_buffer: false,
+            stream_generation: None,
+            format_changed: false,
             frames_delivered: 0,
             damage_requested: false,
             pending_damage: Vec::new(),
