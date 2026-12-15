@@ -20,14 +20,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SPA_META_Header` timestamp and each direct channel frame's `RawFrame::presentation_time`, and
   `PortalHealthEvent::FrameCaptured` reports the time from it to arrival as `content_age`.
 
+- **PipeWire buffers say what changed**, as `SPA_META_VideoDamage`, with as many rectangles as the
+  consumer takes and a bounding box beyond that. The damage was collected and dropped before. A
+  frame that finds no free buffer passes its damage to the next one.
+
 ### Changed
 
-- **Breaking:** `PipeWireManager::queue_buffer` takes the frame's presentation time, and
-  `PortalHealthEvent::FrameCaptured` and `RawFrame` each have a new field (`content_age` and
-  `presentation_time`).
-- **Breaking:** `StreamConfig` has a new `cursor_metadata` field, `queue_buffer` also takes the
-  frame's cursor, and `RawFrame` carries it in `cursor`. A `RawFrame` with a cursor and no `data`
-  is a cursor-only update.
+- **Breaking:** `PipeWireManager::queue_buffer` and its list of parameters are replaced by
+  `queue_frame`, which takes a `RawFrame`.
+- **Breaking:** `PortalHealthEvent::FrameCaptured` and `RawFrame` have new fields (`content_age`;
+  `presentation_time` and `cursor`), and `StreamConfig` has a new `cursor_metadata` field. A
+  `RawFrame` with a cursor and no `data` is a cursor-only update.
 
 ### Fixed
 

@@ -22,10 +22,17 @@ use pipewire::{
     stream::{StreamBox, StreamFlags},
 };
 
+use super::damage::Damage;
 use crate::{
     error::PortalError,
-    wayland::cursor::{CursorImage, FrameCursor},
+    wayland::{
+        cursor::{CursorImage, FrameCursor},
+        screencopy::RawFrame,
+    },
 };
+
+/// The most damage rectangles a buffer's damage meta is offered room for.
+const DAMAGE_REGIONS_MAX: usize = 64;
 
 /// The largest cursor image a buffer's cursor meta is offered room for.
 const CURSOR_SIDE_MAX: usize = 384;
@@ -84,6 +91,8 @@ pub struct PipeWireVideoStream {
     resend_cursor: Arc<AtomicBool>,
     /// The serial of the cursor image the consumer was last sent.
     cursor_sent: Option<u64>,
+    /// Damage of frames that found no buffer, for the next one that does.
+    unsent_damage: Damage,
     /// The time between frames the consumer negotiated, in nanoseconds.
     frame_interval: Arc<AtomicU64>,
     /// The underlying PipeWire stream.
@@ -137,13 +146,6 @@ impl PipeWireVideoStream {
         )]
         let stream: StreamBox<'static> = unsafe { std::mem::transmute(stream) };
 
-        // Build the SPA video format parameter for the stream.
-        let format_pod_bytes =
-            Self::build_video_format_pod(config.width, config.height, config.framerate);
-
-        let format_pod_bytes = format_pod_bytes.ok_or_else(|| {
-            PortalError::PipeWire("Failed to build SPA video format pod".to_string())
-        })?;
         let resend_cursor = Arc::new(AtomicBool::new(false));
         let offered_interval = interval_nanos(config.framerate.max(1), 1).unwrap_or(0);
         let frame_interval = Arc::new(AtomicU64::new(offered_interval));
@@ -171,39 +173,15 @@ impl PipeWireVideoStream {
             })
             .register()
             .map_err(|e| PortalError::PipeWire(format!("Failed to listen to stream: {e}")))?;
-        let cursor_pod_bytes = if config.cursor_metadata {
-            Some(Self::build_cursor_meta_pod().ok_or_else(|| {
-                PortalError::PipeWire("Failed to build SPA cursor meta pod".to_string())
-            })?)
-        } else {
-            None
-        };
-        let meta_pod_bytes = Self::build_meta_pod(
-            libspa::sys::SPA_META_VideoTransform,
-            std::mem::size_of::<libspa::sys::spa_meta_videotransform>(),
-        )
-        .ok_or_else(|| {
-            PortalError::PipeWire("Failed to build SPA video transform meta pod".to_string())
-        })?;
-        let header_pod_bytes = Self::build_meta_pod(
-            libspa::sys::SPA_META_Header,
-            std::mem::size_of::<libspa::sys::spa_meta_header>(),
-        )
-        .ok_or_else(|| PortalError::PipeWire("Failed to build SPA header meta pod".to_string()))?;
-
-        let mut params = vec![
-            pod_from(&format_pod_bytes),
-            pod_from(&meta_pod_bytes),
-            pod_from(&header_pod_bytes),
-        ];
-        params.extend(cursor_pod_bytes.as_deref().map(pod_from));
+        let param_bytes = Self::connect_params(config)?;
+        let mut params: Vec<_> = param_bytes.iter().map(|bytes| pod_from(bytes)).collect();
 
         // Connect as an output (we produce frames).
         // MAP_BUFFERS: we want CPU-accessible buffers to copy screencopy data into.
         // ALLOC_BUFFERS: PipeWire allocates the buffer pool.
         // DRIVER: this stream drives the graph timing (it's a live source).
-        // The meta params give every buffer a SPA_META_VideoTransform area for
-        // the frame's transform and a SPA_META_Header one for its timestamp.
+        // The meta params give every buffer areas for the frame's transform,
+        // timestamp, damage and pointer.
         stream
             .connect(
                 libspa::utils::Direction::Output,
@@ -222,11 +200,45 @@ impl PipeWireVideoStream {
             _listener: listener,
             resend_cursor,
             cursor_sent: None,
+            unsent_damage: Damage::Whole,
             frame_interval,
             stream,
             node_id,
             sequence: 0,
         })
+    }
+
+    /// The params a stream connects with: Its video format, then a meta param
+    /// for each thing a buffer says about its frame.
+    fn connect_params(config: &StreamConfig) -> Result<Vec<Vec<u8>>, PortalError> {
+        let built = |what: &str, pod: Option<Vec<u8>>| {
+            pod.ok_or_else(|| PortalError::PipeWire(format!("Failed to build SPA {what} pod")))
+        };
+        let mut params = vec![
+            built(
+                "video format",
+                Self::build_video_format_pod(config.width, config.height, config.framerate),
+            )?,
+            built(
+                "video transform meta",
+                Self::build_meta_pod(
+                    libspa::sys::SPA_META_VideoTransform,
+                    std::mem::size_of::<libspa::sys::spa_meta_videotransform>(),
+                ),
+            )?,
+            built(
+                "header meta",
+                Self::build_meta_pod(
+                    libspa::sys::SPA_META_Header,
+                    std::mem::size_of::<libspa::sys::spa_meta_header>(),
+                ),
+            )?,
+            built("video damage meta", Self::build_damage_meta_pod())?,
+        ];
+        if config.cursor_metadata {
+            params.push(built("cursor meta", Self::build_cursor_meta_pod())?);
+        }
+        Ok(params)
     }
 
     /// Build a raw SPA video format POD.
@@ -369,12 +381,34 @@ impl PipeWireVideoStream {
     /// Build the meta param that gives each buffer a `SPA_META_Cursor` area,
     /// sized for any image up to [`CURSOR_SIDE_MAX`] square.
     fn build_cursor_meta_pod() -> Option<Vec<u8>> {
+        Self::build_ranged_meta_pod(
+            libspa::sys::SPA_META_Cursor,
+            cursor_area(1),
+            cursor_area(CURSOR_SIDE_MAX),
+        )
+    }
+
+    /// Build the meta param that gives each buffer a `SPA_META_VideoDamage`
+    /// area, for as many rectangles as the consumer takes, up to
+    /// [`DAMAGE_REGIONS_MAX`].
+    fn build_damage_meta_pod() -> Option<Vec<u8>> {
+        let region = std::mem::size_of::<libspa::sys::spa_meta_region>();
+        Self::build_ranged_meta_pod(
+            libspa::sys::SPA_META_VideoDamage,
+            region,
+            region * DAMAGE_REGIONS_MAX,
+        )
+    }
+
+    /// A meta param for an area of `meta_type` of `min` to `max` bytes, `max`
+    /// by default.
+    fn build_ranged_meta_pod(meta_type: u32, min: usize, max: usize) -> Option<Vec<u8>> {
         use libspa::{
             pod::{self, ChoiceValue, Value, serialize::PodSerializer},
             utils::{Choice, ChoiceEnum, ChoiceFlags, Id},
         };
 
-        let size = |side: usize| i32::try_from(cursor_area(side)).ok();
+        let (min, max) = (i32::try_from(min).ok()?, i32::try_from(max).ok()?);
         let mut buffer = Vec::<u8>::with_capacity(128);
         let mut cursor = std::io::Cursor::new(&mut buffer);
         let result = PodSerializer::serialize(
@@ -386,7 +420,7 @@ impl PipeWireVideoStream {
                     pod::Property {
                         key: libspa::sys::SPA_PARAM_META_type,
                         flags: pod::PropertyFlags::empty(),
-                        value: Value::Id(Id(libspa::sys::SPA_META_Cursor)),
+                        value: Value::Id(Id(meta_type)),
                     },
                     pod::Property {
                         key: libspa::sys::SPA_PARAM_META_size,
@@ -394,9 +428,9 @@ impl PipeWireVideoStream {
                         value: Value::Choice(ChoiceValue::Int(Choice(
                             ChoiceFlags::empty(),
                             ChoiceEnum::Range {
-                                default: size(CURSOR_SIDE_MAX)?,
-                                min: size(1)?,
-                                max: size(CURSOR_SIDE_MAX)?,
+                                default: max,
+                                min,
+                                max,
                             },
                         ))),
                     },
@@ -406,7 +440,7 @@ impl PipeWireVideoStream {
         match result {
             Ok((_cursor, _)) => Some(buffer),
             Err(e) => {
-                tracing::error!("Failed to serialize cursor meta pod: {:?}", e);
+                tracing::error!("Failed to serialize meta pod: {:?}", e);
                 None
             }
         }
@@ -451,31 +485,33 @@ impl PipeWireVideoStream {
             .filter(|&serial| serial != 0)
     }
 
-    /// Queue a frame of pixel data into the stream.
+    /// Queue a frame into the stream.
     ///
-    /// Dequeues a buffer from PipeWire, copies the frame data in, writes the
-    /// frame's transform into the buffer's `SPA_META_VideoTransform`, and
-    /// queues the buffer back.
+    /// Dequeues a buffer from PipeWire, copies the frame data in, writes its
+    /// metadata and queues the buffer back. When there's no buffer to put it
+    /// in, its damage is carried over to the next frame that gets one.
     ///
     /// The stream always advertises `BGRx` (see `build_video_format_pod`);
-    /// `format` is the `wl_shm` format the compositor actually delivered, used
-    /// to normalize the copied bytes to that declared order when they differ
-    /// (e.g. `xbgr8888` on wlroots + virtio-gpu, which is RGBx in memory).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one parameter per field of the QueueBuffer command"
-    )]
-    pub fn queue_frame(
-        &mut self,
-        data: &[u8],
-        width: u32,
-        height: u32,
-        stride: u32,
-        format: u32,
-        transform: FrameTransform,
-        presentation_time: Option<Duration>,
-        cursor: Option<&FrameCursor>,
-    ) -> Result<(), PortalError> {
+    /// `format_raw` is the `wl_shm` format the compositor actually delivered,
+    /// used to normalize the copied bytes to that declared order when they
+    /// differ (e.g. `xbgr8888` on wlroots + virtio-gpu, which is RGBx in
+    /// memory).
+    pub fn queue_frame(&mut self, frame: &RawFrame) -> Result<(), PortalError> {
+        // A new consumer has neither the cursor image nor the picture.
+        if self.resend_cursor.swap(false, Ordering::Relaxed) {
+            self.cursor_sent = None;
+            self.unsent_damage = Damage::Whole;
+        }
+        let cursor = frame.cursor.as_ref();
+        let cursor_only = frame.data.is_empty() && cursor.is_some();
+        let damage = if cursor_only {
+            Damage::nothing()
+        } else {
+            let mut damage = self.unsent_damage.clone();
+            damage.add(&Damage::of_frame(&frame.damage_regions));
+            damage
+        };
+
         // pipewire-rs's safe `Buffer` gives no way to write a buffer's
         // metadata, so the buffer is taken and handed back through the raw API.
         // SAFETY: `dequeue_raw_buffer` returns null or a buffer this stream
@@ -487,22 +523,35 @@ impl PipeWireVideoStream {
         )]
         let pw_buffer = unsafe { self.stream.dequeue_raw_buffer() };
         if pw_buffer.is_null() {
+            if !cursor_only {
+                self.unsent_damage = damage;
+            }
             return Err(PortalError::PipeWire(
                 "No buffer available from PipeWire stream".to_string(),
             ));
         }
 
-        if self.resend_cursor.swap(false, Ordering::Relaxed) {
-            self.cursor_sent = None;
-        }
         let send_image = cursor.is_some_and(|cursor| self.cursor_sent != Some(cursor.image_serial));
         let header = FrameMeta {
             cursor,
             send_image,
-            ..FrameMeta::new(transform, self.sequence, presentation_time)
+            damage: &damage,
+            ..FrameMeta::new(
+                frame.claim.transform().unwrap_or_default(),
+                self.sequence,
+                frame.presentation_time,
+            )
         };
         self.sequence += 1;
-        let filled = fill_buffer(pw_buffer, data, width, height, stride, format, header);
+        let filled = fill_buffer(
+            pw_buffer,
+            &frame.data,
+            frame.width,
+            frame.height,
+            frame.stride,
+            frame.format_raw,
+            header,
+        );
 
         // SAFETY: `pw_buffer` was dequeued from this stream above and hasn't
         // been queued since.
@@ -512,6 +561,13 @@ impl PipeWireVideoStream {
         )]
         unsafe {
             self.stream.queue_raw_buffer(pw_buffer);
+        }
+        if !cursor_only {
+            self.unsent_damage = if filled.is_ok() {
+                Damage::nothing()
+            } else {
+                damage
+            };
         }
         filled.map(|image_sent| {
             if image_sent && let Some(cursor) = cursor {
@@ -536,6 +592,8 @@ struct FrameMeta<'a> {
     send_image: bool,
     /// The transform the frame declares.
     transform: FrameTransform,
+    /// What changed since the consumer's last buffer.
+    damage: &'a Damage,
     /// Counts the stream's frames.
     sequence: u64,
     /// The presentation time in nanoseconds, or -1 when unknown.
@@ -551,6 +609,7 @@ impl FrameMeta<'_> {
             cursor: None,
             send_image: false,
             transform,
+            damage: &Damage::Whole,
             sequence,
             pts,
         }
@@ -660,9 +719,54 @@ fn fill_buffer(
         written.seq = header.sequence;
     }
 
+    write_damage(spa_buffer, header.damage, width, height);
+
     Ok(header
         .cursor
         .is_some_and(|cursor| write_cursor(spa_buffer, cursor, header.send_image)))
+}
+
+/// Write `damage` into a buffer's `SPA_META_VideoDamage`, when it has one: The
+/// rectangles, then a zero-sized region unless they fill it.
+#[expect(
+    unsafe_code,
+    reason = "a dequeued buffer's metadata is reached through raw SPA pointers"
+)]
+fn write_damage(
+    spa_buffer: *mut libspa::sys::spa_buffer,
+    damage: &Damage,
+    width: u32,
+    height: u32,
+) {
+    // SAFETY: `spa_buffer` is a dequeued buffer's, valid until it's queued
+    // again; the function only reads its meta table and returns null or one of
+    // its entries.
+    let meta =
+        unsafe { libspa::sys::spa_buffer_find_meta(spa_buffer, libspa::sys::SPA_META_VideoDamage) };
+    // SAFETY: a non-null result points at the buffer's meta entry.
+    let Some(meta) = (unsafe { meta.as_ref() }) else {
+        return;
+    };
+    if meta.data.is_null() {
+        return;
+    }
+    let capacity = meta.size as usize / std::mem::size_of::<libspa::sys::spa_meta_region>();
+    // SAFETY: the meta area holds `meta.size` bytes, so `capacity` regions, at
+    // SPA's 8-byte alignment, and nothing else touches it while the buffer is
+    // dequeued.
+    let regions = unsafe {
+        std::slice::from_raw_parts_mut(meta.data.cast::<libspa::sys::spa_meta_region>(), capacity)
+    };
+    let rectangles = damage.rectangles(width, height, capacity);
+    // Clipped rectangles have no negative sides.
+    let unsigned = |side: i32| u32::try_from(side).unwrap_or(0);
+    for (slot, region) in regions.iter_mut().enumerate() {
+        let rectangle = rectangles.get(slot);
+        region.region.position.x = rectangle.map_or(0, |r| r.x);
+        region.region.position.y = rectangle.map_or(0, |r| r.y);
+        region.region.size.width = rectangle.map_or(0, |r| unsigned(r.width));
+        region.region.size.height = rectangle.map_or(0, |r| unsigned(r.height));
+    }
 }
 
 /// View a pod `PodSerializer` just wrote as a `Pod`, for `connect()`.

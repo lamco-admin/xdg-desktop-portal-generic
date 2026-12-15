@@ -1,6 +1,6 @@
 //! The PipeWire stream's buffers carry each frame's transform as
-//! `SPA_META_VideoTransform` and its presentation time in `SPA_META_Header`, read
-//! back by a consumer on the same daemon.
+//! `SPA_META_VideoTransform`, its presentation time in `SPA_META_Header` and what
+//! changed in `SPA_META_VideoDamage`, read back by a consumer on the same daemon.
 //!
 //! The tests are ignored by default. The first needs a running PipeWire
 //! daemon:
@@ -19,9 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use lamco_frame_orientation::FrameTransform;
+use lamco_frame_orientation::{FrameTransform, OrientationClaim};
 use libspa::{
-    buffer::meta::{MetaHeader, MetaVideoTransform},
+    buffer::meta::{MetaHeader, MetaVideoDamage, MetaVideoTransform},
     pod::{self, Pod, Value, serialize::PodSerializer},
     utils::{Direction, Id},
 };
@@ -31,15 +31,18 @@ use pipewire::{
     stream::{StreamBox, StreamFlags},
 };
 use xdg_desktop_portal_generic::{
-    CursorMode,
+    CursorMode, RawFrame,
     health::{PortalHealthEvent, health_channel},
     pipewire::{PipeWireManager, StreamConfig},
+    types::DamageRect,
     wayland::{CaptureCommand, WaylandConnection},
 };
 
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 32;
 const XRGB8888: u32 = 1;
+/// The damage rectangles the consumer takes a buffer.
+const DAMAGE_SLOTS: usize = 3;
 
 /// An EnumFormat for raw BGRx video of any size, at most `max_rate` frames a
 /// second when given and at any rate otherwise.
@@ -127,8 +130,10 @@ fn meta_param(meta_type: u32, size: usize) -> Vec<u8> {
 }
 
 /// What a consumer reads of one buffer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Seen {
+    /// Each damage rectangle as `(x, y, width, height)`.
+    damage: Vec<(i32, i32, u32, u32)>,
     transform: u32,
     pts: i64,
     /// `CLOCK_MONOTONIC` when the consumer got the buffer.
@@ -171,7 +176,20 @@ fn consume(
                 buffer.find_meta::<MetaVideoTransform>(),
                 buffer.find_meta::<MetaHeader>(),
             ) {
+                let damage = buffer
+                    .find_meta::<MetaVideoDamage>()
+                    .map(|damage| {
+                        damage
+                            .iter()
+                            .map(|region| {
+                                let (at, size) = (region.position(), region.size());
+                                (at.x, at.y, size.width, size.height)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let _ = seen.send(Seen {
+                    damage,
                     transform: transform.as_raw().transform,
                     pts: header.pts(),
                     received_at: monotonic_nanos(),
@@ -191,6 +209,10 @@ fn consume(
         libspa::sys::SPA_META_Header,
         std::mem::size_of::<libspa::sys::spa_meta_header>(),
     );
+    let damage_meta = meta_param(
+        libspa::sys::SPA_META_VideoDamage,
+        std::mem::size_of::<libspa::sys::spa_meta_region>() * DAMAGE_SLOTS,
+    );
     stream
         .connect(
             Direction::Input,
@@ -200,6 +222,7 @@ fn consume(
                 Pod::from_bytes(&format).expect("format pod"),
                 Pod::from_bytes(&transform_meta).expect("meta pod"),
                 Pod::from_bytes(&header_meta).expect("meta pod"),
+                Pod::from_bytes(&damage_meta).expect("meta pod"),
             ],
         )
         .expect("connect to the portal's stream");
@@ -231,34 +254,66 @@ async fn each_buffer_carries_its_frames_transform_and_presentation_time() {
     let consumer = thread::spawn(move || consume(node_id, None, seen_tx, &stop));
 
     let pixels = vec![0_u8; (WIDTH * HEIGHT * 4) as usize];
-    for (transform, presentation_time) in [
-        (FrameTransform::Turned90, Some(Duration::new(12, 345))),
-        (FrameTransform::MirroredTurned270, None),
-        (FrameTransform::VerticalFlip, Some(Duration::new(5_000, 1))),
-        (FrameTransform::Upright, None),
+    let rect = |x, y, width, height| DamageRect {
+        x,
+        y,
+        width,
+        height,
+    };
+    let whole = vec![(0, 0, WIDTH, HEIGHT)];
+    for (transform, presentation_time, damage_regions, reported) in [
+        (
+            FrameTransform::Turned90,
+            Some(Duration::new(12, 345)),
+            Vec::new(),
+            whole.clone(),
+        ),
+        (
+            FrameTransform::MirroredTurned270,
+            None,
+            vec![rect(1, 2, 3, 4), rect(10, 20, 100, 100)],
+            vec![(1, 2, 3, 4), (10, 20, 54, 12)],
+        ),
+        (
+            FrameTransform::VerticalFlip,
+            Some(Duration::new(5_000, 1)),
+            // Two more than fit: The last three become one box.
+            vec![
+                rect(0, 0, 1, 1),
+                rect(2, 2, 1, 1),
+                rect(4, 4, 1, 1),
+                rect(8, 8, 1, 1),
+                rect(16, 16, 2, 2),
+            ],
+            vec![(0, 0, 1, 1), (2, 2, 1, 1), (4, 4, 14, 14)],
+        ),
+        (FrameTransform::Upright, None, Vec::new(), whole),
     ] {
         let sent = (
             transform.wl_code(),
             presentation_time.map_or(-1, |time| i64::try_from(time.as_nanos()).expect("pts")),
         );
+        let mut frame = RawFrame::default();
+        frame.node_id = node_id;
+        frame.data.clone_from(&pixels);
+        frame.width = WIDTH;
+        frame.height = HEIGHT;
+        frame.stride = WIDTH * 4;
+        frame.format_raw = XRGB8888;
+        frame.claim = OrientationClaim::Declared(transform);
+        frame.presentation_time = presentation_time;
+        frame.damage_regions = damage_regions;
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut received = None;
         while received != Some(sent) && Instant::now() < deadline {
-            manager.queue_buffer(
-                node_id,
-                pixels.clone(),
-                WIDTH,
-                HEIGHT,
-                WIDTH * 4,
-                XRGB8888,
-                transform,
-                presentation_time,
-                None,
-            );
-            received = seen
-                .recv_timeout(Duration::from_millis(50))
-                .ok()
-                .map(|got| (got.transform, got.pts));
+            manager.queue_frame(frame.clone());
+            let got = seen.recv_timeout(Duration::from_millis(50)).ok();
+            received = got.as_ref().map(|got| (got.transform, got.pts));
+            // A buffer that carries damage over from a dropped frame says more,
+            // so wait for one that says exactly this frame's.
+            if received == Some(sent) && got.is_some_and(|got| got.damage != reported) {
+                received = None;
+            }
         }
         assert_eq!(received, Some(sent), "{transform:?}");
     }

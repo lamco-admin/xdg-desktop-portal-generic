@@ -1007,18 +1007,7 @@ impl ScreencopyState {
             }
         } else if let Some(pw) = &self.pipewire {
             // PipeWire path, for external consumers
-            let transform = frame.claim.transform().unwrap_or_default();
-            pw.queue_buffer(
-                node_id,
-                frame.data,
-                width,
-                height,
-                frame.stride,
-                frame.format_raw,
-                transform,
-                frame.presentation_time,
-                None,
-            );
+            pw.queue_frame(frame);
             tracing::trace!(node_id, width, height, "Queued frame to PipeWire");
         }
     }

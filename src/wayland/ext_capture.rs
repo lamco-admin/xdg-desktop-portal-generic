@@ -920,18 +920,7 @@ impl ExtCaptureState {
                 tracing::trace!(node_id, width, height, "Sent ext frame via direct channel");
             }
         } else if let Some(pw) = &self.pipewire {
-            let transform = frame.claim.transform().unwrap_or_default();
-            pw.queue_buffer(
-                node_id,
-                frame.data,
-                width,
-                height,
-                frame.stride,
-                frame.format_raw,
-                transform,
-                frame.presentation_time,
-                frame.cursor,
-            );
+            pw.queue_frame(frame);
             tracing::trace!(node_id, width, height, "Queued ext frame to PipeWire");
         }
     }

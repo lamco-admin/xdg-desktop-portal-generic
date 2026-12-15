@@ -17,6 +17,7 @@
 //!                                                             └──────────────────────┘
 //! ```
 
+mod damage;
 pub mod stream;
 
 use std::{
@@ -31,12 +32,15 @@ use std::{
     time::Duration,
 };
 
-use lamco_frame_orientation::FrameTransform;
+use lamco_frame_orientation::{FrameTransform, OrientationClaim};
 use pipewire::loop_::Timeout;
 pub use stream::StreamConfig;
 use tokio::sync::oneshot;
 
-use crate::{error::PortalError, wayland::cursor::FrameCursor};
+use crate::{
+    error::PortalError,
+    wayland::{cursor::FrameCursor, screencopy::RawFrame},
+};
 
 /// Identifiers returned to the caller when a PipeWire stream is created.
 #[derive(Debug, Clone, Copy)]
@@ -67,29 +71,8 @@ pub enum PipeWireCommand {
         /// Reply channel.
         reply: oneshot::Sender<Result<(), PortalError>>,
     },
-    /// Queue a frame buffer into a stream.
-    QueueBuffer {
-        /// PipeWire node ID of the target stream.
-        node_id: u32,
-        /// Raw pixel data.
-        data: Vec<u8>,
-        /// Frame width in pixels.
-        width: u32,
-        /// Frame height in pixels.
-        height: u32,
-        /// Row stride in bytes.
-        stride: u32,
-        /// Pixel format (SPA format enum value).
-        format: u32,
-        /// The transform the frame declares, written into the buffer's
-        /// `SPA_META_VideoTransform`.
-        transform: FrameTransform,
-        /// The frame's presentation time, written into the buffer's
-        /// `SPA_META_Header`.
-        presentation_time: Option<Duration>,
-        /// The pointer, for streams that carry it as metadata.
-        cursor: Option<FrameCursor>,
-    },
+    /// Queue a frame into its stream, [`RawFrame::node_id`].
+    QueueFrame(Box<RawFrame>),
     /// Get a restricted PipeWire connection fd for a client.
     OpenRemote {
         /// Reply channel returning an OwnedFd.
@@ -111,22 +94,13 @@ impl std::fmt::Debug for PipeWireCommand {
                 .debug_struct("DestroyStream")
                 .field("node_id", node_id)
                 .finish(),
-            Self::QueueBuffer {
-                node_id,
-                width,
-                height,
-                stride,
-                format,
-                transform,
-                ..
-            } => f
-                .debug_struct("QueueBuffer")
-                .field("node_id", node_id)
-                .field("width", width)
-                .field("height", height)
-                .field("stride", stride)
-                .field("format", format)
-                .field("transform", transform)
+            Self::QueueFrame(frame) => f
+                .debug_struct("QueueFrame")
+                .field("node_id", &frame.node_id)
+                .field("width", &frame.width)
+                .field("height", &frame.height)
+                .field("stride", &frame.stride)
+                .field("format", &frame.format_raw)
                 .finish(),
             Self::OpenRemote { .. } => f.debug_struct("OpenRemote").finish(),
             Self::Shutdown => write!(f, "Shutdown"),
@@ -201,7 +175,7 @@ impl PipeWireManager {
     /// node nothing consumes (and other applications can see), and connecting at all makes the
     /// capture depend on a socket it doesn't use: a confined application whose PipeWire access
     /// isn't granted couldn't capture. `create_stream` hands out local stream ids instead (with
-    /// no serial), `destroy_stream` and `queue_buffer` do nothing, and `open_remote` fails, since
+    /// no serial), `destroy_stream` and `queue_frame` do nothing, and `open_remote` fails, since
     /// there's no remote to hand a client.
     #[must_use]
     pub fn detached() -> Self {
@@ -356,36 +330,14 @@ impl PipeWireManager {
                         }
                     }
 
-                    PipeWireCommand::QueueBuffer {
-                        node_id,
-                        data,
-                        width,
-                        height,
-                        stride,
-                        format,
-                        transform,
-                        presentation_time,
-                        cursor,
-                    } => {
+                    PipeWireCommand::QueueFrame(frame) => {
+                        let node_id = frame.node_id;
                         if let Some(pw_stream) = streams.get_mut(&node_id) {
-                            if let Err(e) = pw_stream.queue_frame(
-                                &data,
-                                width,
-                                height,
-                                stride,
-                                format,
-                                transform,
-                                presentation_time,
-                                cursor.as_ref(),
-                            ) {
-                                tracing::warn!(
-                                    node_id = node_id,
-                                    error = %e,
-                                    "Failed to queue frame"
-                                );
+                            if let Err(e) = pw_stream.queue_frame(&frame) {
+                                tracing::warn!(node_id, error = %e, "Failed to queue frame");
                             }
                         } else {
-                            tracing::trace!(node_id = node_id, "QueueBuffer for unknown stream");
+                            tracing::trace!(node_id, "QueueFrame for unknown stream");
                         }
                     }
 
@@ -501,44 +453,18 @@ impl PipeWireManager {
             .map_err(|_| PortalError::PipeWire("PipeWire thread dropped reply".to_string()))?
     }
 
-    /// Queue a frame buffer into a stream (fire-and-forget).
+    /// Queue a frame into its stream (fire-and-forget).
     ///
-    /// `transform` is the transform the frame declares (see
-    /// [`crate::RawFrame::claim`]), written into the buffer's
-    /// `SPA_META_VideoTransform` as xdg-desktop-portal-wlr writes it. A frame
-    /// that declares nothing is queued with `FrameTransform::Upright`, SPA's
-    /// "none", since the meta has no value for unknown.
-    ///
-    /// `presentation_time` is the time the compositor gave for the frame (see
-    /// [`crate::RawFrame::presentation_time`]). It becomes the buffer's
-    /// `SPA_META_Header` timestamp, which is -1 when there is none.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one parameter per field of the QueueBuffer command it sends"
-    )]
-    pub fn queue_buffer(
-        &self,
-        node_id: u32,
-        data: Vec<u8>,
-        width: u32,
-        height: u32,
-        stride: u32,
-        format: u32,
-        transform: FrameTransform,
-        presentation_time: Option<Duration>,
-        cursor: Option<FrameCursor>,
-    ) {
-        let _ = self.command_tx.send(PipeWireCommand::QueueBuffer {
-            node_id,
-            data,
-            width,
-            height,
-            stride,
-            format,
-            transform,
-            presentation_time,
-            cursor,
-        });
+    /// The frame's transform is written into the buffer's
+    /// `SPA_META_VideoTransform` as xdg-desktop-portal-wlr writes it; a frame
+    /// that declares nothing is queued with `FrameTransform::Upright`. Its
+    /// presentation time goes into `SPA_META_Header`, its damage into
+    /// `SPA_META_VideoDamage` and its pointer into `SPA_META_Cursor`, each when
+    /// the consumer takes that meta.
+    pub fn queue_frame(&self, frame: RawFrame) {
+        let _ = self
+            .command_tx
+            .send(PipeWireCommand::QueueFrame(Box::new(frame)));
     }
 
     /// Queue a cursor-only update (fire-and-forget): The pointer moved or
@@ -553,17 +479,16 @@ impl PipeWireManager {
         transform: FrameTransform,
         cursor: FrameCursor,
     ) {
-        self.queue_buffer(
+        self.queue_frame(RawFrame {
             node_id,
-            Vec::new(),
             width,
             height,
-            width * 4,
-            format,
-            transform,
-            None,
-            Some(cursor),
-        );
+            stride: width * 4,
+            format_raw: format,
+            claim: OrientationClaim::Declared(transform),
+            cursor: Some(cursor),
+            ..RawFrame::default()
+        });
     }
 
     /// Get a PipeWire remote connection fd for a client.

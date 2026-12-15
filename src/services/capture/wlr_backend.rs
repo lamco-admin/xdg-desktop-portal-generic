@@ -171,7 +171,7 @@ impl CaptureBackend for WlrCaptureBackend {
 
             // Tell the Wayland event loop to start screencopy capture for this output.
             // The event loop will request frames from the compositor and deliver
-            // pixel data to PipeWire via queue_buffer().
+            // pixel data to PipeWire via queue_frame().
             if let Err(e) = self.capture_tx.send(CaptureCommand::StartCapture {
                 output_global_name,
                 node_id,
