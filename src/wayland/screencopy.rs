@@ -265,6 +265,8 @@ pub struct ActiveCapture {
         Option<tokio::sync::oneshot::Sender<std::result::Result<ScreenshotData, String>>>,
     /// When the next frame may be asked for.
     schedule: Schedule,
+    /// Nothing takes the stream's frames, so none is asked for.
+    idle: bool,
     /// Captures that have failed since the last frame.
     failures: u32,
     /// Frames delivered for this capture. The first is always a plain
@@ -580,6 +582,7 @@ impl ScreencopyState {
                 schedule
             },
             failures: 0,
+            idle: false,
             frames_delivered: 0,
             damage_requested: false,
             pending_damage: Vec::new(),
@@ -693,6 +696,7 @@ impl ScreencopyState {
             capture_started: None,
             schedule: Schedule::new(Instant::now()),
             failures: 0,
+            idle: false,
             frames_delivered: 0,
             damage_requested: false,
             pending_damage: Vec::new(),
@@ -1134,6 +1138,51 @@ impl ScreencopyState {
         capture.schedule.issued(Instant::now(), interval);
     }
 
+    /// Stop asking for frames that nothing takes, and ask again for those that
+    /// are wanted once more. A capture delivers one frame first, so its stream
+    /// knows the size and pixel order to offer.
+    ///
+    /// A resumed capture's first request is a plain copy, the whole screen as
+    /// it is: One that waits for damage would show nothing on a still screen.
+    pub(super) fn sync_activity(&mut self, qh: &QueueHandle<WaylandState>) {
+        let mut suspend = Vec::new();
+        let mut resume = Vec::new();
+        for (&node_id, capture) in &self.captures {
+            if capture.screenshot_reply.is_some() {
+                continue;
+            }
+            let wanted =
+                pacing::frames_wanted(self.pipewire.as_deref(), self.frame_tx.is_some(), node_id);
+            if capture.idle && wanted {
+                resume.push(node_id);
+            } else if !capture.idle && !wanted && capture.frames_delivered > 0 {
+                suspend.push(node_id);
+            }
+        }
+        for node_id in suspend {
+            tracing::debug!(node_id, "Nothing takes the stream: asking for no frames");
+            if let Some(capture) = self.captures.get_mut(&node_id) {
+                if let Some(frame) = capture.pending_frame.take() {
+                    frame.destroy();
+                }
+                capture.pending_damage.clear();
+                capture.pending_claim = OrientationClaim::Unknown;
+                capture.idle = true;
+            }
+            if let Some(pipewire) = &self.pipewire {
+                pipewire.discard_frame(node_id);
+            }
+        }
+        for node_id in resume {
+            tracing::debug!(node_id, "The stream is taken again: asking for a frame");
+            if let Some(capture) = self.captures.get_mut(&node_id) {
+                capture.idle = false;
+                capture.frames_delivered = 0;
+            }
+            self.issue_next_frame_request(node_id, qh);
+        }
+    }
+
     /// Issue deferred frame requests whose pacing interval has elapsed.
     ///
     /// Pacing works by declining to issue a request immediately, so nothing
@@ -1147,6 +1196,7 @@ impl ScreencopyState {
             .iter()
             .filter(|(_, c)| {
                 c.pending_frame.is_none()
+                    && !c.idle
                     && c.screenshot_reply.is_none()
                     && c.schedule.is_overdue(now)
             })
@@ -1163,7 +1213,7 @@ impl ScreencopyState {
     pub fn next_pump_wakeup(&self) -> Option<Instant> {
         self.captures
             .values()
-            .filter(|c| c.pending_frame.is_none() && c.screenshot_reply.is_none())
+            .filter(|c| c.pending_frame.is_none() && !c.idle && c.screenshot_reply.is_none())
             .filter_map(|c| c.schedule.wakeup())
             .min()
     }
@@ -1301,6 +1351,7 @@ mod tests {
             screenshot_reply: None,
             schedule: Schedule::new(Instant::now()),
             failures: 0,
+            idle: false,
             frames_delivered: 0,
             damage_requested: false,
             pending_damage: Vec::new(),

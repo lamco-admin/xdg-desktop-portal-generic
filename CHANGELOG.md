@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A `PipeWire` stream is captured only while its consumer streams.** It was captured from the
+  session's start whether or not anything took the frames. Capture now takes one frame at the start,
+  so the stream knows its size and pixel order, then runs only while the stream is streaming. It
+  starts afresh each time, so the first picture is the whole screen as it is. The direct frame
+  channel isn't affected.
 - **Breaking:** `PipeWireManager::queue_buffer` and its list of parameters are replaced by
   `queue_frame`, which takes a `RawFrame`.
 - **Breaking:** `PortalHealthEvent::FrameCaptured` and `RawFrame` have new fields (`content_age`;

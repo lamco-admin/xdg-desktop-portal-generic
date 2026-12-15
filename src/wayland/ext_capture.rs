@@ -156,6 +156,9 @@ pub struct ActiveExtCapture {
     pending_claim: OrientationClaim,
     /// Whether the session has been stopped by the compositor.
     pub stopped: bool,
+    /// Nothing takes the stream's frames, so there's no session until
+    /// something does.
+    idle: bool,
     /// If set, this is a one-shot screenshot capture.
     pub screenshot_reply:
         Option<tokio::sync::oneshot::Sender<std::result::Result<ScreenshotData, String>>>,
@@ -214,6 +217,7 @@ impl ActiveExtCapture {
     /// in; a frame asked for before then would have no buffer to go into.
     fn held_back_by_pacing(&self) -> bool {
         !self.stopped
+            && !self.idle
             && self.constraints.done
             && self.pending_frame.is_none()
             && self.screenshot_reply.is_none()
@@ -342,6 +346,7 @@ impl ExtCaptureState {
             pending_damage: Vec::new(),
             pending_claim: OrientationClaim::Unknown,
             stopped: false,
+            idle: false,
             screenshot_reply: None,
             created_at: Instant::now(),
             timeout_reported: false,
@@ -418,14 +423,17 @@ impl ExtCaptureState {
     }
 
     /// Replace a capture's session (and source) with new ones on the same
-    /// output, keeping its node ID and options. The new session's constraint
-    /// events start the frame loop again through [`Self::on_session_done`].
+    /// output, keeping its node ID and options. An idle capture has none to
+    /// replace and gets new ones when it resumes.
     fn restart_session(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
-        let (Some(source_manager), Some(manager)) =
-            (self.source_manager.clone(), self.manager.clone())
-        else {
-            return;
-        };
+        if self.captures.get(&node_id).is_some_and(|c| !c.idle) {
+            self.end_session(node_id);
+            self.begin_session(node_id, qh);
+        }
+    }
+
+    /// Destroy a capture's frame, cursor session, session and source.
+    fn end_session(&mut self, node_id: u32) {
         let Some(capture) = self.captures.get_mut(&node_id) else {
             return;
         };
@@ -435,8 +443,27 @@ impl ExtCaptureState {
         capture.pending_damage.clear();
         capture.pending_claim = OrientationClaim::Unknown;
         capture.cursor = None;
+        capture.cursor_dirty = false;
         capture.session.destroy();
         capture.source.destroy();
+        capture.constraints = BufferConstraints::default();
+        capture.shm_buffer = None;
+        capture.capture_started = None;
+        capture.pending_presentation_time = None;
+        capture.last_content = None;
+    }
+
+    /// Give a capture a new source and session. The new session's constraint
+    /// events start the frame loop through [`Self::on_session_done`].
+    fn begin_session(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
+        let (Some(source_manager), Some(manager)) =
+            (self.source_manager.clone(), self.manager.clone())
+        else {
+            return;
+        };
+        let Some(capture) = self.captures.get_mut(&node_id) else {
+            return;
+        };
         let options = if capture.paint_cursors {
             ext_image_copy_capture_manager_v1::Options::PaintCursors
         } else {
@@ -445,15 +472,53 @@ impl ExtCaptureState {
         let source = source_manager.create_source(&capture.output, qh, node_id);
         capture.session = manager.create_session(&source, options, qh, node_id);
         capture.source = source;
-        capture.constraints = BufferConstraints::default();
-        capture.shm_buffer = None;
         capture.created_at = Instant::now();
         capture.timeout_reported = false;
-        capture.capture_started = None;
-        capture.pending_presentation_time = None;
-        capture.last_content = None;
         capture.schedule = Schedule::new(Instant::now());
         self.attach_cursor(node_id, qh);
+    }
+
+    /// End the sessions of captures whose frames nothing takes, and begin them
+    /// again for those that are wanted once more. A capture delivers one frame
+    /// first, so its stream knows the size and pixel order to offer.
+    ///
+    /// A resumed capture starts a new session, whose first frame is the whole
+    /// screen as it is: An old session would wait for something to change.
+    pub(super) fn sync_activity(&mut self, qh: &QueueHandle<WaylandState>) {
+        let mut suspend = Vec::new();
+        let mut resume = Vec::new();
+        for (&node_id, capture) in &self.captures {
+            if capture.stopped || capture.screenshot_reply.is_some() {
+                continue;
+            }
+            let wanted =
+                pacing::frames_wanted(self.pipewire.as_deref(), self.frame_tx.is_some(), node_id);
+            if capture.idle && wanted {
+                resume.push(node_id);
+            } else if !capture.idle && !wanted && capture.last_content.is_some() {
+                suspend.push(node_id);
+            }
+        }
+        for node_id in suspend {
+            tracing::debug!(node_id, "Nothing takes the stream: ending the ext session");
+            self.end_session(node_id);
+            if let Some(capture) = self.captures.get_mut(&node_id) {
+                capture.idle = true;
+            }
+            if let Some(pipewire) = &self.pipewire {
+                pipewire.discard_frame(node_id);
+            }
+        }
+        for node_id in resume {
+            tracing::debug!(
+                node_id,
+                "The stream is taken again: starting an ext session"
+            );
+            if let Some(capture) = self.captures.get_mut(&node_id) {
+                capture.idle = false;
+            }
+            self.begin_session(node_id, qh);
+        }
     }
 
     /// The seat gained or lost its pointer: Start or end the cursor sessions.
@@ -485,7 +550,7 @@ impl ExtCaptureState {
         let Some(capture) = self.captures.get_mut(&node_id) else {
             return;
         };
-        if !capture.cursor_metadata || capture.cursor.is_some() || capture.stopped {
+        if !capture.cursor_metadata || capture.cursor.is_some() || capture.stopped || capture.idle {
             return;
         }
         let session = manager.create_pointer_cursor_session(
@@ -613,6 +678,7 @@ impl ExtCaptureState {
             pending_damage: Vec::new(),
             pending_claim: OrientationClaim::Unknown,
             stopped: false,
+            idle: false,
             screenshot_reply: Some(reply),
             created_at: Instant::now(),
             timeout_reported: false,
@@ -639,9 +705,11 @@ impl ExtCaptureState {
             if let Some(frame) = capture.pending_frame.take() {
                 frame.destroy();
             }
-            // Destroy session and source
-            capture.session.destroy();
-            capture.source.destroy();
+            // An idle capture has none left to destroy
+            if !capture.idle {
+                capture.session.destroy();
+                capture.source.destroy();
+            }
             // SHM buffer is dropped automatically
             tracing::info!(node_id, "Stopped ext capture");
         }
@@ -1097,7 +1165,11 @@ impl ExtCaptureState {
 
         for capture in self.captures.values_mut() {
             // Only check sessions still waiting for constraints
-            if capture.constraints.done || capture.stopped || capture.timeout_reported {
+            if capture.constraints.done
+                || capture.idle
+                || capture.stopped
+                || capture.timeout_reported
+            {
                 continue;
             }
 
@@ -1245,6 +1317,7 @@ mod tests {
             pending_damage: Vec::new(),
             pending_claim: OrientationClaim::Unknown,
             stopped: false,
+            idle: false,
             screenshot_reply: None,
             created_at: Instant::now(),
             timeout_reported: false,

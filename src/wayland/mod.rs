@@ -23,7 +23,11 @@ pub mod screencopy;
 pub mod transient_output;
 
 use std::{
-    os::unix::io::{AsFd, AsRawFd},
+    io::Read,
+    os::unix::{
+        io::{AsFd, AsRawFd},
+        net::UnixStream,
+    },
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -826,6 +830,21 @@ impl WaylandConnection {
         .map_or(100, |ms| ms.clamp(1, 100))
     }
 
+    /// A socket that gets a byte whenever a stream starts or stops, when
+    /// frames go to `PipeWire` streams.
+    fn watch_stream_changes(&self) -> Option<UnixStream> {
+        let capture = &self.state.ext_capture;
+        let pipewire = capture.pipewire.as_ref()?;
+        if capture.frame_tx.is_some() {
+            return None;
+        }
+        let (read, write) = UnixStream::pair().ok()?;
+        read.set_nonblocking(true).ok()?;
+        write.set_nonblocking(true).ok()?;
+        pipewire.wake_on_stream_changes(write);
+        Some(read)
+    }
+
     /// Spawn a Wayland event loop on the current thread.
     ///
     /// This consumes the WaylandConnection and runs it in a blocking loop,
@@ -852,6 +871,7 @@ impl WaylandConnection {
         self.state.transient_output.defer_create_replies = true;
 
         let fd = self.connection.as_fd().as_raw_fd();
+        let stream_changes = self.watch_stream_changes();
 
         while !stop.load(Ordering::Relaxed) {
             // Poll the Wayland fd, capped at 100ms but shortened when a
@@ -859,20 +879,28 @@ impl WaylandConnection {
             // sooner — otherwise the fixed 100ms cap would coarsen pacing
             // for any interval tighter than that (e.g. 30fps ≈ 33ms).
             let poll_timeout_ms = self.next_pump_wakeup_ms();
-            let mut pollfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
+            // The compositor's socket, and the stream changes when there are
+            // streams to follow; poll() skips a negative descriptor.
+            let mut pollfds = [
+                libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: stream_changes.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
 
-            // SAFETY: pollfd is a valid local struct, nfds=1, timeout is a
-            // small non-negative millisecond value computed just above.
-            // poll() is a standard POSIX syscall with no memory safety concerns here.
+            // SAFETY: pollfds is a valid local array of the length passed, and the
+            // timeout is a small non-negative millisecond value computed above.
             #[expect(
                 unsafe_code,
-                reason = "poll() is a standard POSIX syscall with a valid local pollfd struct"
+                reason = "poll() is a standard POSIX syscall with a valid local pollfd array"
             )]
-            let poll_result = unsafe { libc::poll(&raw mut pollfd, 1, poll_timeout_ms) };
+            let poll_result = unsafe { libc::poll(pollfds.as_mut_ptr(), 2, poll_timeout_ms) };
 
             if poll_result < 0 {
                 let err = std::io::Error::last_os_error();
@@ -909,7 +937,14 @@ impl WaylandConnection {
             // then dispatch them to handlers. prepare_read() + read_events()
             // is required — dispatch_pending() alone only processes events
             // already in the buffer from previous reads.
-            if pollfd.revents & libc::POLLIN != 0
+            if pollfds[1].revents & libc::POLLIN != 0
+                && let Some(mut changes) = stream_changes.as_ref()
+            {
+                let mut bytes = [0; 64];
+                while matches!(changes.read(&mut bytes), Ok(n) if n > 0) {}
+            }
+
+            if pollfds[0].revents & libc::POLLIN != 0
                 && let Some(guard) = self.event_queue.prepare_read()
             {
                 match guard.read() {
@@ -943,6 +978,9 @@ impl WaylandConnection {
                     break;
                 }
             }
+
+            self.state.screencopy.sync_activity(&self.queue_handle);
+            self.state.ext_capture.sync_activity(&self.queue_handle);
 
             // Flush outgoing requests
             match self.connection.flush() {

@@ -886,6 +886,82 @@ async fn live_compositor_capture_is_paced_to_the_negotiated_rate() {
     assert!((24..=32).contains(&buffers), "buffers consumed: {buffers}");
 }
 
+#[tokio::test]
+#[ignore = "needs PipeWire and a wlroots compositor"]
+async fn live_compositor_capture_runs_only_while_a_consumer_streams() {
+    let mut connection = WaylandConnection::connect().expect("compositor");
+    let (health_tx, mut health) = health_channel();
+    connection.set_health_sender(health_tx);
+    let manager = Arc::new(PipeWireManager::start().expect("PipeWire manager"));
+    let (stop, shared, capture_tx, event_loop) =
+        connection.spawn_event_loop_with_frame_channel(Arc::clone(&manager), None);
+    let output = shared
+        .lock()
+        .expect("state")
+        .sources
+        .first()
+        .cloned()
+        .expect("an output");
+    let node_id = manager
+        .create_stream(StreamConfig {
+            source_id: output.id,
+            width: output.width,
+            height: output.height,
+            framerate: 30,
+            cursor_metadata: false,
+        })
+        .await
+        .expect("portal stream")
+        .node_id;
+    let mut captured = move || {
+        std::iter::from_fn(|| health.try_recv().ok())
+            .filter(|event| matches!(event, PortalHealthEvent::FrameCaptured { .. }))
+            .count()
+    };
+    capture_tx
+        .send(CaptureCommand::StartCapture {
+            output_global_name: output.id,
+            node_id,
+            width: output.width,
+            height: output.height,
+            cursor_mode: CursorMode::Hidden,
+        })
+        .expect("start capture");
+
+    thread::sleep(Duration::from_millis(1500));
+    let alone = captured();
+    println!("frames captured with no consumer: {alone}");
+    assert!((1..=2).contains(&alone), "with no consumer: {alone}");
+
+    let (mark_tx, marks) = mpsc::channel();
+    let (ask, asked) = mpsc::channel();
+    let consumer = thread::spawn(move || consume_marks(node_id, mark_tx, &asked));
+    let arrives = || marks.recv_timeout(Duration::from_secs(3)).is_ok();
+    assert!(arrives(), "a picture when the consumer connects");
+
+    for pause in 1..=2 {
+        ask.send(Ask::Pause).expect("consumer");
+        thread::sleep(Duration::from_millis(500));
+        captured();
+        let _ = marks.try_iter().count();
+        thread::sleep(Duration::from_secs(1));
+        let paused = captured();
+        assert_eq!(paused, 0, "captured while paused, pause {pause}");
+        ask.send(Ask::Resume).expect("consumer");
+        assert!(arrives(), "a picture after pause {pause}");
+    }
+
+    drop(ask);
+    consumer.join().expect("consumer thread");
+    thread::sleep(Duration::from_millis(500));
+    captured();
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(captured(), 0, "captured after the consumer left");
+
+    stop.store(true, Ordering::SeqCst);
+    event_loop.join().expect("event loop");
+}
+
 #[test]
 #[ignore = "needs a wlroots compositor"]
 fn live_compositor_presentation_time_reaches_the_direct_channel() {

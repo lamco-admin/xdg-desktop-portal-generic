@@ -1,0 +1,101 @@
+//! What a stream's consumer is doing, shared between the `PipeWire` thread,
+//! which learns it, and capture, which acts on it.
+
+use std::{
+    io::Write,
+    os::unix::net::UnixStream,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+/// Wakes the thread that captures, which otherwise sleeps on its compositor's
+/// socket.
+#[derive(Debug, Default)]
+pub(super) struct Waker(Mutex<Option<UnixStream>>);
+
+impl Waker {
+    /// Write to `to` from now on when something changes.
+    pub(super) fn set(&self, to: UnixStream) {
+        if let Ok(mut waker) = self.0.lock() {
+            *waker = Some(to);
+        }
+    }
+
+    fn wake(&self) {
+        if let Ok(mut waker) = self.0.lock()
+            && let Some(to) = waker.as_mut()
+        {
+            // A full pipe already has a wake-up waiting.
+            let _ = to.write(&[0]);
+        }
+    }
+}
+
+/// One stream's side of its negotiation, as capture needs it.
+#[derive(Debug, Default)]
+pub(super) struct StreamSignals {
+    /// The time between frames, in nanoseconds: Negotiated, or the offered
+    /// rate's.
+    pub(super) frame_interval: AtomicU64,
+    streaming: AtomicBool,
+    waker: OnceLock<Arc<Waker>>,
+}
+
+impl StreamSignals {
+    pub(super) fn new(frame_interval: u64) -> Self {
+        Self {
+            frame_interval: AtomicU64::new(frame_interval),
+            ..Self::default()
+        }
+    }
+
+    /// Wake `waker` when the stream starts or stops.
+    pub(super) fn wake(&self, waker: Arc<Waker>) {
+        let _ = self.waker.set(waker);
+    }
+
+    /// Whether a consumer is taking frames.
+    pub(super) fn is_streaming(&self) -> bool {
+        self.streaming.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_streaming(&self, streaming: bool) {
+        if self.streaming.swap(streaming, Ordering::Relaxed) != streaming
+            && let Some(waker) = self.waker.get()
+        {
+            waker.wake();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use super::*;
+
+    #[test]
+    fn capture_is_woken_only_when_streaming_changes() {
+        let (to, mut from) = UnixStream::pair().expect("pair");
+        from.set_nonblocking(true).expect("nonblocking");
+        let waker = Arc::new(Waker::default());
+        waker.set(to);
+        let signals = StreamSignals::new(1);
+        signals.wake(Arc::clone(&waker));
+        let mut wakes = move || {
+            let mut bytes = [0; 16];
+            from.read(&mut bytes).unwrap_or(0)
+        };
+
+        signals.set_streaming(false);
+        assert_eq!(wakes(), 0);
+        signals.set_streaming(true);
+        signals.set_streaming(true);
+        assert_eq!(wakes(), 1);
+        assert!(signals.is_streaming());
+        signals.set_streaming(false);
+        assert_eq!(wakes(), 1);
+    }
+}

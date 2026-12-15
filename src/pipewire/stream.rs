@@ -13,7 +13,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -24,7 +24,7 @@ use pipewire::{
     stream::{StreamBox, StreamFlags},
 };
 
-use super::damage::Damage;
+use super::{damage::Damage, signals::StreamSignals};
 use crate::{
     error::PortalError,
     wayland::{
@@ -65,16 +65,13 @@ pub struct StreamConfig {
 struct ListenerData {
     /// The shape and pixel order the consumer negotiated.
     negotiated: Rc<Cell<Option<Layout>>>,
-    /// Whether the stream is running. A buffer queued before that starts no
-    /// cycle, so nothing would carry it to the consumer.
-    streaming: Rc<Cell<bool>>,
     /// Set each time the stream starts running, for the newest frame to go out
     /// again.
     restarted: Rc<Cell<bool>>,
     /// The meta params, sent again with the buffer params for each format.
     meta_params: Vec<Vec<u8>>,
     resend_cursor: Arc<AtomicBool>,
-    frame_interval: Arc<AtomicU64>,
+    signals: Arc<StreamSignals>,
     /// The interval of the offered rate, which applies until a consumer
     /// negotiates one.
     offered_interval: u64,
@@ -220,8 +217,6 @@ pub struct PipeWireVideoStream {
     offered: Layout,
     /// The layout the consumer negotiated.
     negotiated: Rc<Cell<Option<Layout>>>,
-    /// Whether the stream is running.
-    streaming: Rc<Cell<bool>>,
     /// Set when the stream starts running.
     restarted: Rc<Cell<bool>>,
     /// The highest frame rate offered.
@@ -232,8 +227,8 @@ pub struct PipeWireVideoStream {
     waited: bool,
     /// Times the newest frame is still to be sent again.
     repeats: u8,
-    /// The time between frames the consumer negotiated, in nanoseconds.
-    frame_interval: Arc<AtomicU64>,
+    /// The negotiated interval and whether the stream is running.
+    signals: Arc<StreamSignals>,
     /// The underlying PipeWire stream.
     // SAFETY: StreamBox borrows from CoreBox, but we ensure streams are destroyed
     // before the core in run_thread() cleanup. The 'static is a lifetime erasure
@@ -287,22 +282,20 @@ impl PipeWireVideoStream {
 
         let param_bytes = Self::connect_params(config)?;
         let negotiated = Rc::new(Cell::new(None));
-        let streaming = Rc::new(Cell::new(false));
         let restarted = Rc::new(Cell::new(false));
         let mut params: Vec<_> = param_bytes.iter().map(|bytes| pod_from(bytes)).collect();
 
         let resend_cursor = Arc::new(AtomicBool::new(false));
         let offered_interval = interval_nanos(config.framerate.max(1), 1).unwrap_or(0);
-        let frame_interval = Arc::new(AtomicU64::new(offered_interval));
+        let signals = Arc::new(StreamSignals::new(offered_interval));
         let listener = Self::listen(
             &stream,
             ListenerData {
                 negotiated: Rc::clone(&negotiated),
-                streaming: Rc::clone(&streaming),
                 restarted: Rc::clone(&restarted),
                 meta_params: param_bytes[1..].to_vec(),
                 resend_cursor: Arc::clone(&resend_cursor),
-                frame_interval: Arc::clone(&frame_interval),
+                signals: Arc::clone(&signals),
                 offered_interval,
             },
         )?;
@@ -345,13 +338,12 @@ impl PipeWireVideoStream {
                 format: libspa::sys::SPA_VIDEO_FORMAT_BGRx,
             },
             negotiated,
-            streaming,
             restarted,
             framerate: config.framerate,
             last_cycle: Instant::now(),
             waited: false,
             repeats: 0,
-            frame_interval,
+            signals,
             stream,
             node_id,
             sequence: 0,
@@ -367,7 +359,7 @@ impl PipeWireVideoStream {
             .add_local_listener_with_user_data(data)
             .state_changed(|_stream, data, _old, new| {
                 let streaming = matches!(new, pipewire::stream::StreamState::Streaming);
-                data.streaming.set(streaming);
+                data.signals.set_streaming(streaming);
                 if streaming {
                     data.resend_cursor.store(true, Ordering::Relaxed);
                     data.restarted.set(true);
@@ -392,7 +384,9 @@ impl PipeWireVideoStream {
                 let interval = param
                     .and_then(negotiated_interval)
                     .unwrap_or(data.offered_interval);
-                data.frame_interval.store(interval, Ordering::Relaxed);
+                data.signals
+                    .frame_interval
+                    .store(interval, Ordering::Relaxed);
                 tracing::debug!(interval_ns = interval, "Stream frame interval");
             })
             .register()
@@ -660,10 +654,19 @@ impl PipeWireVideoStream {
         }
     }
 
-    /// The time between frames the consumer negotiated, in nanoseconds, kept
-    /// current as it renegotiates.
-    pub(super) fn frame_interval_handle(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.frame_interval)
+    /// What capture needs of the stream's negotiation, kept current.
+    pub(super) fn signals(&self) -> Arc<StreamSignals> {
+        Arc::clone(&self.signals)
+    }
+
+    /// Forget the newest frame, so that a stream that starts again shows none
+    /// older than the pause.
+    pub(super) fn discard_newest(&mut self) {
+        self.newest = None;
+        self.pending = false;
+        self.waited = false;
+        self.repeats = 0;
+        self.unsent_damage = Damage::Whole;
     }
 
     /// Get the PipeWire node ID for this stream.
@@ -734,10 +737,10 @@ impl PipeWireVideoStream {
     /// Send the newest frame if it's waiting, or the stream restarted, and the
     /// consumer can take it now.
     pub(super) fn flush(&mut self) -> Result<(), PortalError> {
-        if self.streaming.get() && self.restarted.replace(false) && self.newest.is_some() {
+        if self.signals.is_streaming() && self.restarted.replace(false) && self.newest.is_some() {
             self.pending = true;
         }
-        let spacing = Duration::from_nanos(self.frame_interval.load(Ordering::Relaxed));
+        let spacing = Duration::from_nanos(self.signals.frame_interval.load(Ordering::Relaxed));
         if !self.pending && self.repeats > 0 && self.last_cycle.elapsed() >= spacing {
             self.repeats -= 1;
             self.pending = true;
@@ -756,14 +759,14 @@ impl PipeWireVideoStream {
             if std::mem::take(&mut self.waited) {
                 self.repeats = REPEATS_AFTER_A_WAIT;
             }
-        } else if self.streaming.get() {
+        } else if self.signals.is_streaming() {
             if self.repeats == 0 {
                 self.waited = true;
             }
             // Only a cycle brings returned buffers back, and nothing queued
             // asks for one: A consumer that held every buffer would otherwise
             // never get another frame.
-            let spacing = Duration::from_nanos(self.frame_interval.load(Ordering::Relaxed));
+            let spacing = Duration::from_nanos(self.signals.frame_interval.load(Ordering::Relaxed));
             if self.last_cycle.elapsed() >= spacing {
                 self.run_cycle();
             }
@@ -804,7 +807,11 @@ impl PipeWireVideoStream {
         }
         let cursor = frame.cursor.as_ref();
         let cursor_only = frame.data.is_empty();
-        let Some(negotiated) = self.negotiated.get().filter(|_| self.streaming.get()) else {
+        let Some(negotiated) = self
+            .negotiated
+            .get()
+            .filter(|_| self.signals.is_streaming())
+        else {
             return Ok(false);
         };
         let layout = Layout::of(frame);
