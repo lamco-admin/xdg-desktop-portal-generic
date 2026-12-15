@@ -34,7 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   500 ms with shared memory and the portal 60 ms against 1270 ms, and a GPU consumer
   (GStreamer's `glupload`) got the same picture as through shared memory. libgbm is loaded when
   needed: Without it, or if allocating fails, or if a run of frames has to be copied, the stream
-  offers shared memory alone. `XDG_DESKTOP_PORTAL_GENERIC_DMABUF=0` turns it off. On
+  offers shared memory alone. Of the modifiers a consumer takes, one with a single plane is
+  preferred to one with an auxiliary plane (AMD's DCC is two): GStreamer's `glupload` rejects the
+  two-plane buffer and encoders import compressed surfaces badly; a consumer that takes only the
+  two-plane ones still gets them. `XDG_DESKTOP_PORTAL_GENERIC_DMABUF=0` turns it off. On
   `wlr-screencopy` the frame names only a format, so the device and the modifiers come from the
   compositor's `zwp_linux_dmabuf_feedback_v1`. Not offered to the direct channel, where reading a
   DMA-BUF costs more than the copy it saves, or to screenshots. There's no explicit sync yet.

@@ -9,7 +9,7 @@
 //! Every step that can fail drops back to shared memory, which is always
 //! offered beside DMA-BUF.
 
-use std::{rc::Rc, sync::Arc};
+use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 use libspa::{
     pod::{self, Pod, PodPropFlags, Value, deserialize::PodDeserializer},
@@ -42,6 +42,9 @@ pub(super) struct OfferedFormat {
     /// The DRM format the buffers are made as, which the compositor takes.
     pub(super) drm: u32,
     pub(super) modifiers: Vec<u64>,
+    /// How many planes a buffer of each modifier has, as a test allocation
+    /// showed.
+    pub(super) planes: HashMap<u64, usize>,
 }
 
 /// The formats an offer comes to: `BGRx` and `RGBx` where the compositor has
@@ -71,6 +74,7 @@ pub(super) fn offered_formats(offer: &DmabufOffer) -> Vec<OfferedFormat> {
                 spa,
                 drm,
                 modifiers,
+                planes: HashMap::new(),
             })
         })
     })
@@ -196,6 +200,24 @@ pub(super) fn buffers_pod(planes: usize) -> Option<Vec<u8>> {
     Some(buffer)
 }
 
+/// The modifiers to let the driver choose among: Those of a buffer with one
+/// plane, when the consumer takes any. A modifier with an auxiliary plane, a
+/// compression one as AMD's DCC, is what the driver likes best, but consumers
+/// stumble on it (GStreamer's `glupload` rejects the buffer) and encoders import
+/// it least well; a consumer that takes only those still gets them.
+fn prefer_one_plane(candidates: &[u64], planes: &HashMap<u64, usize>) -> Vec<u64> {
+    let single: Vec<u64> = candidates
+        .iter()
+        .copied()
+        .filter(|modifier| planes.get(modifier) == Some(&1))
+        .collect();
+    if single.is_empty() {
+        candidates.to_vec()
+    } else {
+        single
+    }
+}
+
 /// What the stream settled on with its consumer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Fixated {
@@ -288,10 +310,13 @@ impl DmabufState {
         let formats: Vec<OfferedFormat> = formats
             .into_iter()
             .filter_map(|mut format| {
+                let mut planes = HashMap::new();
                 format.modifiers.retain(|modifier| {
                     gbm.allocate(offer.width, offer.height, format.drm, &[*modifier])
+                        .map(|test| planes.insert(*modifier, test.planes.len()))
                         .is_ok()
                 });
+                format.planes = planes;
                 (!format.modifiers.is_empty()).then_some(format)
             })
             .collect();
@@ -306,6 +331,10 @@ impl DmabufState {
         tracing::debug!(
             formats = formats.len(),
             modifiers = formats.iter().map(|f| f.modifiers.len()).sum::<usize>(),
+            offered = ?formats
+                .iter()
+                .map(|f| (format!("{:#010x}", f.drm), f.modifiers.iter().map(|m| format!("{m:#x}")).collect::<Vec<_>>()))
+                .collect::<Vec<_>>(),
             "Offering DMA-BUFs"
         );
         self.gbm = Some(gbm);
@@ -363,7 +392,8 @@ impl DmabufState {
         candidates: &[u64],
     ) -> Result<Vec<Vec<u8>>, PortalError> {
         let (gbm, offer, format) = self.parts(spa)?;
-        let test = gbm.allocate(offer.width, offer.height, format.drm, candidates)?;
+        let candidates = prefer_one_plane(candidates, &format.planes);
+        let test = gbm.allocate(offer.width, offer.height, format.drm, &candidates)?;
         tracing::debug!(
             candidates = candidates.len(),
             chosen = format!("{:#x}", test.modifier),
@@ -477,6 +507,7 @@ mod tests {
                 spa: libspa::sys::SPA_VIDEO_FORMAT_BGRx,
                 drm: XRGB8888,
                 modifiers: vec![MODIFIER_LINEAR, 7],
+                planes: HashMap::new(),
             }]
         );
     }
@@ -490,6 +521,16 @@ mod tests {
         assert_eq!(formats.len(), 1);
         assert_eq!(formats[0].spa, libspa::sys::SPA_VIDEO_FORMAT_RGBx);
         assert_eq!(formats[0].drm, ABGR8888);
+    }
+
+    #[test]
+    fn a_modifier_with_one_plane_is_preferred_to_one_with_an_auxiliary_plane() {
+        let planes = HashMap::from([(0, 1), (7, 2), (9, 1)]);
+        assert_eq!(prefer_one_plane(&[7, 9, 0], &planes), [9, 0]);
+        // A consumer that takes only the two-plane one still gets it, and so
+        // does one whose modifiers weren't probed.
+        assert_eq!(prefer_one_plane(&[7], &planes), [7]);
+        assert_eq!(prefer_one_plane(&[5], &planes), [5]);
     }
 
     #[test]
