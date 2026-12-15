@@ -3,7 +3,8 @@
 //!
 //! Ignored by default. It needs a PipeWire daemon and `WAYLAND_DISPLAY` naming
 //! a compositor with cursor capture sessions, virtual pointers, a hardware
-//! cursor and one 1280x720 output whose content stays still. `CURSOR_TRANSFORM`
+//! cursor and one output. `CURSOR_STILL` says the output's content stays still,
+//! so pointer moves must come as cursor-only updates, and `CURSOR_TRANSFORM`
 //! gives the output's `wl_output` transform, when it has one:
 //! `cargo test --test live_cursor_metadata -- --ignored --nocapture`.
 //! With `CURSOR_LATE_POINTER` set, the pointer appears after capture starts and
@@ -44,9 +45,6 @@ use xdg_desktop_portal_generic::{
     pipewire::{PipeWireManager, StreamConfig},
     wayland::{CaptureCommand, WaylandConnection},
 };
-
-const WIDTH: u32 = 1280;
-const HEIGHT: u32 = 720;
 
 /// A virtual pointer on its own connection.
 struct Pointer {
@@ -284,12 +282,8 @@ fn consume(node_id: u32, seen: mpsc::Sender<Seen>, stop: &mpsc::Receiver<()>) {
 #[ignore = "needs PipeWire and a still compositor with cursor capture"]
 async fn a_metadata_stream_carries_the_pointer() {
     let transform = output_transform();
-    let upright = transform.output_extent(WIDTH, HEIGHT);
     let late = std::env::var_os("CURSOR_LATE_POINTER").is_some();
     let early = (!late).then(Pointer::create);
-    if let Some(pointer) = &early {
-        pointer.move_to(20, 20, upright);
-    }
 
     let connection = WaylandConnection::connect().expect("compositor");
     let manager = Arc::new(PipeWireManager::start().expect("PipeWire manager"));
@@ -302,6 +296,11 @@ async fn a_metadata_stream_carries_the_pointer() {
         .first()
         .cloned()
         .expect("an output");
+    // The pointer's moves span the output, whatever its scale.
+    let upright = transform.output_extent(output.width, output.height);
+    if let Some(pointer) = &early {
+        pointer.move_to(20, 20, upright);
+    }
     let node_id = manager
         .create_stream(StreamConfig {
             source_id: output.id,
@@ -382,7 +381,11 @@ fn check(buffers: &[Seen], moves: [(i32, i32); 3], late: bool) {
             .all(|&(w, h, set, _)| w > 0 && h > 0 && set > 0),
         "an empty image"
     );
-    assert!(images.len() <= 2, "the image is resent: {}", images.len());
+    // Sent only when it changes. A real desktop changes the pointer over panels.
+    assert!(
+        images.windows(2).all(|pair| pair[0].3 != pair[1].3),
+        "an unchanged image is resent: {images:?}"
+    );
     let (width, height, _, _) = images[0];
     assert!(
         buffers.iter().filter(|b| b.id != 0).all(|b| {
@@ -391,9 +394,17 @@ fn check(buffers: &[Seen], moves: [(i32, i32); 3], late: bool) {
         }),
         "a hotspot outside the image"
     );
-    assert!(
-        buffers.iter().any(|b| b.cursor_only),
-        "a still picture needs cursor-only updates"
+    if std::env::var_os("CURSOR_STILL").is_some() {
+        assert!(
+            buffers.iter().any(|b| b.cursor_only),
+            "a still picture needs cursor-only updates"
+        );
+    }
+    println!(
+        "{} buffers, {} cursor-only, {} images",
+        buffers.len(),
+        buffers.iter().filter(|b| b.cursor_only).count(),
+        images.len()
     );
 }
 
