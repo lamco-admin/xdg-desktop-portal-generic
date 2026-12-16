@@ -964,21 +964,21 @@ impl RemoteDesktopInterface {
 
         let mut backend = self.input_backend.lock().await;
 
-        // Convert keysym to keycode via the backend's XKB keymap
-        let keycode = backend.keysym_to_keycode(keysym as u32).ok_or_else(|| {
-            PortalError::Config(format!(
-                "No keycode found for keysym 0x{keysym:04x} in current keymap"
-            ))
-        })?;
+        // The keysym's key in the backend's XKB keymap, with Shift around it
+        // if it needs that.
+        let events = backend
+            .keysym_key_events(
+                keysym as u32,
+                KeyState::from_dbus(state),
+                current_time_usec(),
+            )
+            .ok_or_else(|| {
+                PortalError::Config(format!(
+                    "No keycode found for keysym 0x{keysym:04x} in current keymap"
+                ))
+            })?;
 
-        backend.inject_event(
-            &session_id,
-            InputEvent::Keyboard(KeyboardEvent {
-                keycode,
-                state: KeyState::from_dbus(state),
-                time_usec: current_time_usec(),
-            }),
-        )?;
+        backend.inject_event_batch(&session_id, &events)?;
 
         Ok(())
     }

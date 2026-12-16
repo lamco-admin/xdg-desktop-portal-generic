@@ -195,6 +195,31 @@ pub trait InputBackend: Send + Sync {
     ///   extension is unsupported by this backend, or failed)
     fn keysym_to_keycode(&mut self, keysym: u32) -> Option<u32>;
 
+    /// The key events that type `keysym`, for a press or a release.
+    ///
+    /// The keycode [`keysym_to_keycode`](Self::keysym_to_keycode) gives may
+    /// need a modifier: In the "us" layout `!` is the `1` key with Shift. A
+    /// backend that knows its keymap presses and releases that modifier
+    /// around the key's press, unless the modifiers already held type the
+    /// keysym. The default is the bare key.
+    ///
+    /// Returns `None` if no keycode is available for the keysym.
+    fn keysym_key_events(
+        &mut self,
+        keysym: u32,
+        state: crate::types::KeyState,
+        time_usec: u64,
+    ) -> Option<Vec<crate::types::InputEvent>> {
+        let keycode = self.keysym_to_keycode(keysym)?;
+        Some(vec![crate::types::InputEvent::Keyboard(
+            crate::types::KeyboardEvent {
+                keycode,
+                state,
+                time_usec,
+            },
+        )])
+    }
+
     /// Set the mapping from PipeWire stream node IDs to output geometry.
     ///
     /// Used for multi-monitor absolute pointer positioning. When a
