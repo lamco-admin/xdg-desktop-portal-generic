@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A screen cast captures the cursor in the mode chosen with its sources.** `cursor_mode` is an
+  option of `SelectSources`, but it was read from `Start`'s options, which never carry it, so every
+  ScreenCast session embedded the cursor. A RemoteDesktop session with sources didn't read it at
+  all. Both now capture with the mode `SelectSources` was given: hidden, embedded or metadata.
+
 ## [4.1.0] - 2026-12-16
 
 The direct frame channel can carry a frame as a GPU buffer, so a hardware encoder on a wlroots or Smithay

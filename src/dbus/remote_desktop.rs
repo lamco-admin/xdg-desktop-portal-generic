@@ -30,8 +30,8 @@ use crate::{
     },
     session::{PersistMode, SessionManager, SourceOffer},
     types::{
-        ButtonState, CursorMode, DeviceTypes, InputEvent, KeyState, KeyboardEvent, PointerEvent,
-        ScrollAxis, StreamInfo, TouchEvent,
+        ButtonState, DeviceTypes, InputEvent, KeyState, KeyboardEvent, PointerEvent, ScrollAxis,
+        StreamInfo, TouchEvent,
     },
     wayland::AvailableProtocols,
 };
@@ -539,10 +539,11 @@ impl RemoteDesktopInterface {
 
         // If sources were selected (combined RemoteDesktop+ScreenCast session),
         // create capture streams before starting the session.
+        let cursor_mode = offer.map(|offer| offer.cursor_mode).unwrap_or_default();
         let mut streams = if sources_selected && !sources.is_empty() {
             let mut backend = self.capture_backend.lock().await;
             backend
-                .create_capture_session(&sources, CursorMode::default())
+                .create_capture_session(&sources, cursor_mode)
                 .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
         } else {
             vec![]

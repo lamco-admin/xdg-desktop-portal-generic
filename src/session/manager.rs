@@ -12,7 +12,7 @@ use zbus::ObjectPath;
 use super::state::{PersistMode, Session};
 use crate::{
     error::{PortalError, Result},
-    types::SourceInfo,
+    types::{CursorMode, SourceInfo},
 };
 
 /// Default maximum sessions per application.
@@ -44,7 +44,8 @@ struct RestoreGrant {
     expires_at: SystemTime,
 }
 
-/// The sources `Start` asks the user to authorize for a session.
+/// The sources `Start` asks the user to authorize for a session, and how they
+/// are to be captured.
 #[derive(Debug, Clone)]
 pub(crate) struct SourceOffer {
     /// Sources the consent dialog offers.
@@ -54,15 +55,22 @@ pub(crate) struct SourceOffer {
     /// Whether every offered source starts out chosen. Otherwise only the
     /// first one does.
     pub(crate) preselect_all: bool,
+    /// The cursor mode requested with the sources.
+    pub(crate) cursor_mode: CursorMode,
 }
 
 impl SourceOffer {
     /// Offer exactly `sources`, as chosen by a picker or a restore grant.
-    pub(crate) fn chosen(sources: Vec<SourceInfo>, multiple: bool) -> Self {
+    pub(crate) fn chosen(
+        sources: Vec<SourceInfo>,
+        multiple: bool,
+        cursor_mode: CursorMode,
+    ) -> Self {
         Self {
             sources,
             multiple,
             preselect_all: true,
+            cursor_mode,
         }
     }
 }
