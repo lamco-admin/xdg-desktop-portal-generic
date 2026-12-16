@@ -1013,28 +1013,115 @@ impl WlrInputBackend {
         }
     }
 
-    /// Search `keymap` for a keycode that already produces `keysym` at level
-    /// 0 (unshifted) of layout 0 — i.e. without needing the dynamic pool.
-    fn static_keysym_to_keycode(keymap: &xkbcommon::xkb::Keymap, keysym: u32) -> Option<u32> {
+    /// Search `keymap` for a key of its own that types `keysym`, without
+    /// needing the dynamic pool: alone, or with Shift held.
+    ///
+    /// A key that has the keysym on its unshifted level wins over one that
+    /// has it on the shifted level.
+    fn layout_key(keymap: &xkbcommon::xkb::Keymap, keysym: u32) -> Option<LayoutKey> {
         use xkbcommon::xkb;
 
-        for keycode in keymap.min_keycode().raw()..=keymap.max_keycode().raw() {
-            let xkb_keycode = xkb::Keycode::new(keycode);
-            let num_levels = keymap.num_levels_for_key(xkb_keycode, 0);
+        let at_level = |level| {
+            (keymap.min_keycode().raw()..=keymap.max_keycode().raw()).find(|&keycode| {
+                let xkb_keycode = xkb::Keycode::new(keycode);
+                keymap.num_levels_for_key(xkb_keycode, 0) > level
+                    && keymap
+                        .key_get_syms_by_level(xkb_keycode, 0, level)
+                        .iter()
+                        .any(|sym| sym.raw() == keysym)
+            })
+        };
 
-            for level in 0..num_levels {
-                let syms = keymap.key_get_syms_by_level(xkb_keycode, 0, level);
-                for sym in syms {
-                    if sym.raw() == keysym {
-                        // XKB keycodes are evdev keycodes + 8
-                        return Some(keycode - 8);
-                    }
+        // XKB keycodes are evdev keycodes + 8
+        if let Some(keycode) = at_level(0) {
+            return Some(LayoutKey::Plain(keycode - 8));
+        }
+        let keycode = at_level(1)?;
+        // The second level isn't Shift for every key type, so ask the keymap.
+        let mut shifted = xkb::State::new(keymap);
+        shifted.update_key((SYNTHETIC_SHIFT + 8).into(), xkb::KeyDirection::Down);
+        (shifted.key_get_one_sym(xkb::Keycode::new(keycode)).raw() == keysym)
+            .then_some(LayoutKey::Shifted(keycode - 8))
+    }
+
+    /// Bind a dynamic pool keycode to `keysym`, for a character the layout
+    /// has no key for.
+    fn pool_keycode(&mut self, keysym: u32) -> Option<u32> {
+        use xkbcommon::xkb;
+
+        // Covers CJK, accented Latin, and any other character the base layout
+        // has no key for -- see EI-TEXT-SCOPING-2026-09-07.md in lamco-admin
+        // (`~/lamco-admin/projects/xdg-desktop-portal-generic/`).
+        let xkb_data = self.state.xkb.as_mut()?;
+        let (slot, changed) = xkb_data.dynamic_pool.resolve(keysym);
+        let evdev_keycode = DYNAMIC_POOL_EVDEV_CODES[slot];
+
+        if changed {
+            let Some(spliced) = splice_dynamic_keysyms(
+                &xkb_data.base_keymap_string,
+                &xkb_data.pool_key_names,
+                &xkb_data.dynamic_pool,
+            ) else {
+                tracing::error!(keysym, "Failed to splice dynamic keysym into keymap text");
+                return None;
+            };
+
+            let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+            let Some(new_keymap) = xkb::Keymap::new_from_string(
+                &context,
+                spliced.clone(),
+                xkb::KEYMAP_FORMAT_TEXT_V1,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            ) else {
+                tracing::error!(
+                    keysym,
+                    "Spliced keymap failed to recompile; keeping prior keymap"
+                );
+                return None;
+            };
+
+            xkb_data.state = xkb::State::new(&new_keymap);
+            xkb_data.keymap = new_keymap;
+            xkb_data.keymap_string = spliced;
+
+            tracing::debug!(
+                keysym,
+                keycode = evdev_keycode,
+                "Dynamically bound keycode for keysym; re-uploading keymap to active sessions"
+            );
+
+            // xkb_data's borrow ends here (last use above); re-borrow self
+            // to reach `sessions` and `flush()`.
+            let keymap_string = self.state.xkb.as_ref()?.keymap_string.clone();
+            for ctx in self.sessions.values() {
+                if let Some(ref keyboard) = ctx.keyboard
+                    && let Err(e) = Self::set_keyboard_keymap(keyboard, &keymap_string)
+                {
+                    tracing::warn!(
+                        error = %e,
+                        "Failed to re-upload extended keymap to a session's keyboard"
+                    );
                 }
+            }
+            if let Err(e) = self.flush() {
+                tracing::warn!(error = %e, "Failed to flush after keymap re-upload");
             }
         }
 
-        None
+        Some(evdev_keycode)
     }
+}
+
+/// Evdev `KEY_RIGHTSHIFT`, pressed around a key to type its shifted symbol.
+const SYNTHETIC_SHIFT: u32 = 54;
+
+/// How one of the keymap's own keys types a keysym.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutKey {
+    /// The key alone types it.
+    Plain(u32),
+    /// The key types it while Shift is held.
+    Shifted(u32),
 }
 
 impl InputBackend for WlrInputBackend {
@@ -1139,78 +1226,46 @@ impl InputBackend for WlrInputBackend {
     }
 
     fn keysym_to_keycode(&mut self, keysym: u32) -> Option<u32> {
-        use xkbcommon::xkb;
-
-        // Fast path: the keysym already has a keycode in the base "us"
-        // layout (the common case -- ASCII/Latin characters). Doesn't touch
-        // the dynamic pool, so it never costs a keymap re-upload.
-        if let Some(keycode) =
-            Self::static_keysym_to_keycode(&self.state.xkb.as_ref()?.keymap, keysym)
-        {
-            return Some(keycode);
+        // The keysym usually has a key in the base "us" layout (ASCII/Latin
+        // characters). That doesn't touch the dynamic pool, so it never costs
+        // a keymap re-upload.
+        match Self::layout_key(&self.state.xkb.as_ref()?.keymap, keysym) {
+            Some(LayoutKey::Plain(keycode) | LayoutKey::Shifted(keycode)) => Some(keycode),
+            None => self.pool_keycode(keysym),
         }
+    }
 
-        // Fallback: dynamically bind a pool keycode to this keysym. Covers
-        // CJK, accented Latin, and any other character the base layout has
-        // no key for -- see EI-TEXT-SCOPING-2026-09-07.md in lamco-admin
-        // (`~/lamco-admin/projects/xdg-desktop-portal-generic/`).
-        let xkb_data = self.state.xkb.as_mut()?;
-        let (slot, changed) = xkb_data.dynamic_pool.resolve(keysym);
-        let evdev_keycode = DYNAMIC_POOL_EVDEV_CODES[slot];
-
-        if changed {
-            let Some(spliced) = splice_dynamic_keysyms(
-                &xkb_data.base_keymap_string,
-                &xkb_data.pool_key_names,
-                &xkb_data.dynamic_pool,
-            ) else {
-                tracing::error!(keysym, "Failed to splice dynamic keysym into keymap text");
-                return None;
-            };
-
-            let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-            let Some(new_keymap) = xkb::Keymap::new_from_string(
-                &context,
-                spliced.clone(),
-                xkb::KEYMAP_FORMAT_TEXT_V1,
-                xkb::KEYMAP_COMPILE_NO_FLAGS,
-            ) else {
-                tracing::error!(
-                    keysym,
-                    "Spliced keymap failed to recompile; keeping prior keymap"
-                );
-                return None;
-            };
-
-            xkb_data.state = xkb::State::new(&new_keymap);
-            xkb_data.keymap = new_keymap;
-            xkb_data.keymap_string = spliced;
-
-            tracing::debug!(
-                keysym,
-                keycode = evdev_keycode,
-                "Dynamically bound keycode for keysym; re-uploading keymap to active sessions"
-            );
-
-            // xkb_data's borrow ends here (last use above); re-borrow self
-            // to reach `sessions` and `flush()`.
-            let keymap_string = self.state.xkb.as_ref()?.keymap_string.clone();
-            for ctx in self.sessions.values() {
-                if let Some(ref keyboard) = ctx.keyboard
-                    && let Err(e) = Self::set_keyboard_keymap(keyboard, &keymap_string)
-                {
-                    tracing::warn!(
-                        error = %e,
-                        "Failed to re-upload extended keymap to a session's keyboard"
-                    );
-                }
+    fn keysym_key_events(
+        &mut self,
+        keysym: u32,
+        state: KeyState,
+        time_usec: u64,
+    ) -> Option<Vec<InputEvent>> {
+        let key = |keycode, state| {
+            InputEvent::Keyboard(KeyboardEvent {
+                keycode,
+                state,
+                time_usec,
+            })
+        };
+        let xkb_data = self.state.xkb.as_ref()?;
+        let keycode = match Self::layout_key(&xkb_data.keymap, keysym) {
+            // `!` is Shift+1. Unless the modifiers already held make the key
+            // type the keysym, hold Shift for the press alone.
+            Some(LayoutKey::Shifted(keycode))
+                if state == KeyState::Pressed
+                    && xkb_data.state.key_get_one_sym((keycode + 8).into()).raw() != keysym =>
+            {
+                return Some(vec![
+                    key(SYNTHETIC_SHIFT, KeyState::Pressed),
+                    key(keycode, KeyState::Pressed),
+                    key(SYNTHETIC_SHIFT, KeyState::Released),
+                ]);
             }
-            if let Err(e) = self.flush() {
-                tracing::warn!(error = %e, "Failed to flush after keymap re-upload");
-            }
-        }
-
-        Some(evdev_keycode)
+            Some(LayoutKey::Plain(keycode) | LayoutKey::Shifted(keycode)) => keycode,
+            None => self.pool_keycode(keysym)?,
+        };
+        Some(vec![key(keycode, state)])
     }
 
     fn set_health_sender(&mut self, tx: crate::health::HealthSender) {
@@ -1542,6 +1597,23 @@ mod tests {
             }
         }
         assert!(found, "Should find a keycode for XKB_KEY_a");
+    }
+
+    #[test]
+    fn a_layout_key_types_a_keysym_alone_or_with_shift() {
+        let mut state = WlrState::default();
+        WlrInputBackend::init_xkb(&mut state).unwrap();
+        let keymap = &state.xkb.as_ref().unwrap().keymap;
+        let layout_key = |keysym| WlrInputBackend::layout_key(keymap, keysym);
+
+        // Evdev KEY_1 is 2, KEY_A is 30 and KEY_GRAVE is 41.
+        assert_eq!(layout_key(0x31), Some(LayoutKey::Plain(2)));
+        assert_eq!(layout_key(0x61), Some(LayoutKey::Plain(30)));
+        assert_eq!(layout_key(0x21), Some(LayoutKey::Shifted(2)));
+        assert_eq!(layout_key(0x41), Some(LayoutKey::Shifted(30)));
+        assert_eq!(layout_key(0x7e), Some(LayoutKey::Shifted(41)));
+        // A CJK character has no key in the layout.
+        assert_eq!(layout_key(0x0100_4e2d), None);
     }
 
     #[test]
