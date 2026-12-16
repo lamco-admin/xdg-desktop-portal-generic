@@ -155,6 +155,20 @@ pub enum CaptureCommand {
         /// Reply channel for the captured frame data.
         reply: tokio::sync::oneshot::Sender<std::result::Result<ScreenshotData, String>>,
     },
+    /// Turn GPU buffers on the direct frame channel on or off while capture
+    /// runs, as [`WaylandConnection::enable_direct_dmabuf`] does before it
+    /// starts. The frame being copied keeps the kind of buffer it has; the next
+    /// one uses the new setting.
+    SetDirectDmabuf {
+        /// Whether frames may go into GPU buffers.
+        enabled: bool,
+    },
+    /// Say which formats and modifiers the direct channel's consumer imports, as
+    /// [`WaylandConnection::set_direct_dmabuf_importable`] does.
+    SetDirectDmabufImportable {
+        /// Each DRM fourcc with the modifiers imported; `None` for no restriction.
+        importable: Option<Vec<(u32, Vec<u64>)>>,
+    },
 }
 
 impl std::fmt::Debug for CaptureCommand {
@@ -197,6 +211,14 @@ impl std::fmt::Debug for CaptureCommand {
             CaptureCommand::QueryOutputInfo { global_name, .. } => f
                 .debug_struct("QueryOutputInfo")
                 .field("global_name", global_name)
+                .finish(),
+            Self::SetDirectDmabuf { enabled } => f
+                .debug_struct("SetDirectDmabuf")
+                .field("enabled", enabled)
+                .finish(),
+            Self::SetDirectDmabufImportable { importable } => f
+                .debug_struct("SetDirectDmabufImportable")
+                .field("importable", importable)
                 .finish(),
             Self::CaptureScreenshot {
                 output_global_name, ..
@@ -711,6 +733,30 @@ impl WaylandConnection {
         self.force_wlr_screencopy = force;
     }
 
+    /// Let the direct frame channel carry GPU buffers.
+    ///
+    /// With it on, a frame goes into a GPU buffer that the consumer imports, and
+    /// arrives as [`RawFrame::dmabuf`](crate::RawFrame::dmabuf) with no pixels in
+    /// `data`, whenever the compositor takes DMA-BUFs in a format an importer
+    /// takes as it is. Every other frame is memory, as before, so the consumer
+    /// handles both. Off by default: A consumer that reads `data` needs nothing
+    /// changed.
+    pub fn enable_direct_dmabuf(&mut self, enabled: bool) {
+        self.state.screencopy.direct_dmabuf = enabled;
+        self.state.ext_capture.direct_dmabuf = enabled;
+    }
+
+    /// Say which formats and modifiers the direct channel's consumer imports, so that GPU
+    /// buffers are allocated only in those. Without it the driver picks any layout the
+    /// compositor takes, which can be one the consumer would have to map through the CPU.
+    pub fn set_direct_dmabuf_importable(&mut self, importable: Option<Vec<(u32, Vec<u64>)>>) {
+        self.state
+            .screencopy
+            .direct_importable
+            .clone_from(&importable);
+        self.state.ext_capture.direct_importable = importable;
+    }
+
     /// Set the ext-capture handshake timeout.
     ///
     /// If a capture session doesn't receive constraint events (`buffer_size`,
@@ -1110,6 +1156,12 @@ impl WaylandConnection {
                             );
                         }
                     }
+                }
+                CaptureCommand::SetDirectDmabuf { enabled } => {
+                    self.enable_direct_dmabuf(enabled);
+                }
+                CaptureCommand::SetDirectDmabufImportable { importable } => {
+                    self.set_direct_dmabuf_importable(importable);
                 }
                 CaptureCommand::StopCapture { node_id } => {
                     if use_ext {

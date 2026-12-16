@@ -159,6 +159,8 @@ struct Finished {
     borrowed: Option<u64>,
     /// Whether the frame went straight into a buffer its consumer reads.
     in_place: bool,
+    /// The frame as a GPU buffer, in which case `data` is empty.
+    dmabuf: Option<super::frame_data::DmaFrame>,
 }
 
 /// State for one active ext-image-copy-capture session.
@@ -336,6 +338,11 @@ pub struct ExtCaptureState {
     /// embedded portal-generic deployment in lamco-rdp-server (PipeWire's
     /// buffer pointers can't be shared across separate connections).
     pub frame_tx: Option<std::sync::mpsc::Sender<super::screencopy::RawFrame>>,
+    /// Whether the direct channel's consumer takes GPU buffers.
+    pub direct_dmabuf: bool,
+    /// The formats and modifiers the consumer imports, when it says: GPU buffers are then
+    /// allocated only in those.
+    pub direct_importable: Option<Vec<(u32, Vec<u64>)>>,
     /// Reference to the wl_shm global for buffer allocation.
     pub shm: Option<WlShm>,
     /// The `zwp_linux_dmabuf_v1` global, which turns a dma-buf into a
@@ -915,7 +922,16 @@ impl ExtCaptureState {
     /// given them: Not for screenshots or for the direct channel, which read
     /// the pixels themselves, where a dma-buf costs more than it saves.
     fn dmabuf_offer(&self, node_id: u32) -> Option<crate::pipewire::DmabufOffer> {
-        if self.linux_dmabuf.is_none() || self.frame_tx.is_some() || !crate::dmabuf::enabled() {
+        if self.frame_tx.is_some() {
+            return None;
+        }
+        self.compositor_dmabufs(node_id)
+    }
+
+    /// What the compositor takes as DMA-BUFs for a capture's frames, whoever
+    /// reads them.
+    fn compositor_dmabufs(&self, node_id: u32) -> Option<crate::pipewire::DmabufOffer> {
+        if self.linux_dmabuf.is_none() || !crate::dmabuf::enabled() {
             return None;
         }
         let capture = self.captures.get(&node_id)?;
@@ -1070,14 +1086,18 @@ impl ExtCaptureState {
         // direct channel's is the frame itself, the stream's is queued.
         let in_place = borrowed.is_some();
         let lent = borrowed;
-        let (data, borrowed) = match borrowed {
-            Some(id) if self.frame_tx.is_some() => (capture.direct.frame(id), None),
-            Some(id) => (FrameData::default(), Some(id)),
+        let (data, borrowed, dmabuf) = match borrowed {
+            Some(id) if self.frame_tx.is_some() => {
+                let (data, dmabuf) = capture.direct.frame(id);
+                (data, None, dmabuf)
+            }
+            Some(id) => (FrameData::default(), Some(id), None),
             None => (
                 {
                     buf.capture_finished();
                     buf.read_pixels().into()
                 },
+                None,
                 None,
             ),
         };
@@ -1094,6 +1114,7 @@ impl ExtCaptureState {
             claim: std::mem::replace(&mut capture.pending_claim, OrientationClaim::Unknown),
             borrowed,
             in_place,
+            dmabuf,
         })
     }
 
@@ -1129,6 +1150,7 @@ impl ExtCaptureState {
             claim,
             borrowed,
             in_place,
+            dmabuf,
         }) = self.finish_frame(node_id)
         else {
             return;
@@ -1180,6 +1202,7 @@ impl ExtCaptureState {
                 claim,
                 presentation_time,
                 cursor,
+                dmabuf,
             };
             match (borrowed, &self.pipewire) {
                 (Some(id), Some(pipewire)) => pipewire.queue_lent(id, captured),
@@ -1469,7 +1492,14 @@ impl ExtCaptureState {
         };
         let unused = capture.send_frame_request(node_id, lend, importers, qh);
         capture.schedule.issued(Instant::now(), interval);
-        if let (Some(id), Some(pipewire)) = (unused, &self.pipewire) {
+        let Some(id) = unused else {
+            return;
+        };
+        if self.frame_tx.is_some() {
+            if let Some(capture) = self.captures.get_mut(&node_id) {
+                capture.direct.give_back(id);
+            }
+        } else if let Some(pipewire) = &self.pipewire {
             pipewire.give_back(node_id, id);
         }
     }
@@ -1478,6 +1508,7 @@ impl ExtCaptureState {
     /// channel's pool or of the `PipeWire` stream. Screenshots take memory of
     /// capture's own.
     fn lend(&mut self, node_id: u32) -> Lend {
+        let dma_offer = self.direct_dma_offer(node_id);
         let Some(capture) = self.captures.get_mut(&node_id) else {
             return Lend::Copy;
         };
@@ -1491,6 +1522,18 @@ impl ExtCaptureState {
         };
         if self.frame_tx.is_some() {
             let lent = &mut capture.lent;
+            if let Some(offer) = dma_offer {
+                let want = super::frame_data::DirectDma {
+                    device: offer.device,
+                    width: offer.width,
+                    height: offer.height,
+                    fourcc: offer.fourcc,
+                    modifiers: &offer.modifiers,
+                };
+                if let Some(lend) = capture.direct.lend_dma(&want, |id| lent.spoiled(id)) {
+                    return lend;
+                }
+            }
             return capture.direct.lend(&format, |id| lent.spoiled(id));
         }
         self.pipewire.as_ref().map_or(Lend::Copy, |pipewire| {
@@ -1502,6 +1545,22 @@ impl ExtCaptureState {
                 format.format_raw,
             )
         })
+    }
+
+    /// The GPU buffer this capture's next frame can go into, when the direct
+    /// channel's consumer takes them.
+    fn direct_dma_offer(&self, node_id: u32) -> Option<super::frame_data::DirectDmaOffer> {
+        if !self.direct_dmabuf || self.frame_tx.is_none() {
+            return None;
+        }
+        let capture = self.captures.get(&node_id)?;
+        if capture.screenshot_reply.is_some() {
+            return None;
+        }
+        super::frame_data::DirectDmaOffer::of(
+            &self.compositor_dmabufs(node_id)?,
+            self.direct_importable.as_deref(),
+        )
     }
 
     /// Drop the pending frame and hand back the buffer it was to fill.

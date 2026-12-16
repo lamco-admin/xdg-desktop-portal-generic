@@ -245,6 +245,8 @@ struct Finished {
     borrowed: Option<u64>,
     /// Whether the frame went straight into a buffer its consumer reads.
     in_place: bool,
+    /// The frame as a GPU buffer, in which case `data` is empty.
+    dmabuf: Option<super::frame_data::DmaFrame>,
 }
 
 /// State for one active screen capture (output → PipeWire stream).
@@ -451,8 +453,14 @@ pub struct RawFrame {
     /// `wlr-screencopy` lets a compositor use a clock with any offset.
     pub presentation_time: Option<std::time::Duration>,
     /// The pointer, in the `Metadata` cursor mode. A frame with a cursor and
-    /// no `data` is a cursor-only update: The picture hasn't changed.
+    /// neither `data` nor `dmabuf` is a cursor-only update: The picture hasn't
+    /// changed.
     pub cursor: Option<super::cursor::FrameCursor>,
+    /// The picture as a GPU buffer, for a consumer that asked for them (see
+    /// `WaylandConnection::enable_direct_dmabuf`). `data` is empty then, and
+    /// `stride` and `format_raw` describe the memory frame that would have been
+    /// sent instead.
+    pub dmabuf: Option<super::frame_data::DmaFrame>,
 }
 
 /// The time from a frame's presentation time to now, or `None` if it isn't a
@@ -482,6 +490,7 @@ impl Default for RawFrame {
             claim: OrientationClaim::Unknown,
             presentation_time: None,
             cursor: None,
+            dmabuf: None,
         }
     }
 }
@@ -510,6 +519,11 @@ pub struct ScreencopyState {
     pub pipewire: Option<Arc<PipeWireManager>>,
     /// Direct frame channel for in-process consumers (bypasses PipeWire).
     pub frame_tx: Option<std::sync::mpsc::Sender<RawFrame>>,
+    /// Whether the direct channel's consumer takes GPU buffers.
+    pub direct_dmabuf: bool,
+    /// The formats and modifiers the consumer imports, when it says: GPU buffers are then
+    /// allocated only in those.
+    pub direct_importable: Option<Vec<(u32, Vec<u64>)>>,
     /// Reference to the wl_shm global for buffer allocation.
     pub shm: Option<WlShm>,
     /// The `zwp_linux_dmabuf_v1` global, which turns a dma-buf into a
@@ -842,7 +856,16 @@ impl ScreencopyState {
     /// modifiers its feedback names. Not for the direct channel, which reads
     /// the pixels itself, or for screenshots.
     fn dmabuf_offer(&self, node_id: u32) -> Option<crate::pipewire::DmabufOffer> {
-        if self.linux_dmabuf.is_none() || self.frame_tx.is_some() || !crate::dmabuf::enabled() {
+        if self.frame_tx.is_some() {
+            return None;
+        }
+        self.compositor_dmabufs(node_id)
+    }
+
+    /// What the compositor takes as DMA-BUFs for a capture's frames, whoever
+    /// reads them.
+    fn compositor_dmabufs(&self, node_id: u32) -> Option<crate::pipewire::DmabufOffer> {
+        if self.linux_dmabuf.is_none() || !crate::dmabuf::enabled() {
             return None;
         }
         let capture = self.captures.get(&node_id)?;
@@ -954,6 +977,7 @@ impl ScreencopyState {
         let lend = self.lend(node_id);
         let (shm, dmabuf) = (self.shm.clone(), self.linux_dmabuf.clone());
         let pipewire = self.pipewire.clone();
+        let direct = self.frame_tx.is_some();
         let Some(capture) = self.captures.get_mut(&node_id) else {
             return;
         };
@@ -998,6 +1022,8 @@ impl ScreencopyState {
                     .flatten();
                 if borrowed.is_some() {
                     capture.borrowed = Some(id);
+                } else if direct {
+                    capture.direct.give_back(id);
                 } else if let Some(pipewire) = &pipewire {
                     pipewire.give_back(node_id, id);
                 }
@@ -1030,6 +1056,7 @@ impl ScreencopyState {
     /// channel's pool or of the `PipeWire` stream. Screenshots take memory of
     /// capture's own.
     fn lend(&mut self, node_id: u32) -> Lend {
+        let dma_offer = self.direct_dma_offer(node_id);
         let Some(capture) = self.captures.get_mut(&node_id) else {
             return Lend::Copy;
         };
@@ -1043,6 +1070,18 @@ impl ScreencopyState {
         };
         if self.frame_tx.is_some() {
             let lent = &mut capture.lent;
+            if let Some(offer) = dma_offer {
+                let want = super::frame_data::DirectDma {
+                    device: offer.device,
+                    width: offer.width,
+                    height: offer.height,
+                    fourcc: offer.fourcc,
+                    modifiers: &offer.modifiers,
+                };
+                if let Some(lend) = capture.direct.lend_dma(&want, |id| lent.spoiled(id)) {
+                    return lend;
+                }
+            }
             return capture.direct.lend(&format, |id| lent.spoiled(id));
         }
         self.pipewire.as_ref().map_or(Lend::Copy, |pipewire| {
@@ -1054,6 +1093,23 @@ impl ScreencopyState {
                 format.format_raw,
             )
         })
+    }
+
+    /// The GPU buffer this capture's next frame can go into, when the direct
+    /// channel's consumer takes them: A format the engines import without a
+    /// channel swap, on the device the compositor named.
+    fn direct_dma_offer(&self, node_id: u32) -> Option<super::frame_data::DirectDmaOffer> {
+        if !self.direct_dmabuf || self.frame_tx.is_none() {
+            return None;
+        }
+        let capture = self.captures.get(&node_id)?;
+        if capture.screenshot_reply.is_some() {
+            return None;
+        }
+        super::frame_data::DirectDmaOffer::of(
+            &self.compositor_dmabufs(node_id)?,
+            self.direct_importable.as_deref(),
+        )
     }
 
     /// Drop the pending frame and hand back the buffer it was to fill.
@@ -1148,10 +1204,13 @@ impl ScreencopyState {
         // A lent buffer goes to the consumer as the compositor wrote it: The
         // direct channel's is the frame itself, the stream's is queued.
         let in_place = borrowed.is_some();
-        let (data, borrowed) = match borrowed {
-            Some(id) if self.frame_tx.is_some() => (capture.direct.frame(id), None),
-            Some(id) => (FrameData::default(), Some(id)),
-            None => (buf.read_pixels().into(), None),
+        let (data, borrowed, dmabuf) = match borrowed {
+            Some(id) if self.frame_tx.is_some() => {
+                let (data, dmabuf) = capture.direct.frame(id);
+                (data, None, dmabuf)
+            }
+            Some(id) => (FrameData::default(), Some(id), None),
+            None => (buf.read_pixels().into(), None, None),
         };
         Some(Finished {
             data,
@@ -1164,6 +1223,7 @@ impl ScreencopyState {
             claim,
             borrowed,
             in_place,
+            dmabuf,
         })
     }
 
@@ -1207,6 +1267,7 @@ impl ScreencopyState {
             claim,
             borrowed,
             in_place,
+            dmabuf,
         }) = self.finish_frame(node_id)
         else {
             return;
@@ -1242,6 +1303,7 @@ impl ScreencopyState {
                 claim,
                 presentation_time,
                 cursor: None,
+                dmabuf,
             };
             match (borrowed, &self.pipewire) {
                 (Some(id), Some(pipewire)) => pipewire.queue_lent(id, captured),
