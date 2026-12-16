@@ -5,6 +5,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.1.0] - 2026-12-16
+
+The direct frame channel can carry a frame as a GPU buffer, so a hardware encoder on a wlroots or Smithay
+compositor reads the compositor's picture without a copy through the CPU. It is off unless the consumer
+turns it on, so a consumer that reads `RawFrame::data` needs nothing changed. `RawFrame` and
+`CaptureCommand` are `#[non_exhaustive]`, so the new field and variants aren't breaking.
+
+### Added
+
+- **GPU buffers on the direct frame channel.** `WaylandConnection::enable_direct_dmabuf(true)` makes the
+  capture write frames into GPU buffers it allocates through libgbm on the compositor's device, and the
+  frame arrives as `RawFrame::dmabuf`, a `DmaFrame`, with no pixels in `data`. `DmaFrame` and `DmaPlane`
+  give the consumer the planes' file descriptors, offsets and strides, and the buffer's DRM fourcc, size,
+  modifier and `dev_t`. The compositor has finished writing when the frame arrives, since the protocol's
+  `ready` says so, so there is no fence to wait for. Dropping the last clone of a `DmaFrame` gives the
+  buffer back to the capture's pool of four, so a consumer keeps the frame for as long as the GPU uses the
+  buffer. Both `ext-image-copy-capture-v1` and `wlr-screencopy` carry them.
+
+- **The consumer can say which layouts it imports.**
+  `WaylandConnection::set_direct_dmabuf_importable` takes each DRM fourcc with the modifiers the consumer's
+  importer accepts, and a buffer is allocated only in a modifier that is on both that list and the
+  compositor's. Without it the driver picks any layout the compositor takes, which can be a compressed
+  tiling (Battlemage's, for one) that the consumer would have to map through the CPU.
+
+- **GPU buffers can be switched while capture runs.** `CaptureCommand::SetDirectDmabuf` and
+  `CaptureCommand::SetDirectDmabufImportable` do what the two calls above do. The frame being copied keeps the
+  kind of buffer it has, and the next one uses the new setting.
+
+### Changed
+
+- A frame is a GPU buffer only when the compositor takes `XRGB8888` or `ARGB8888` with a modifier the
+  consumer imports. The red-blue swapped formats would need a channel swap, which only the CPU does, so
+  they and any format with no layout in common go into shared memory as before, and the consumer gets
+  both kinds of frame. `RawFrame::dmabuf` is `None` for those.
+
+- A direct channel buffer that isn't used for a frame is returned to the pool at once, not kept until the
+  capture ends.
+
 ## [4.0.0] - 2026-12-15
 
 ### Added
