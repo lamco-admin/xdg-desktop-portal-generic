@@ -89,6 +89,7 @@ struct Recorded {
     destroyed_contexts: Arc<StdMutex<Vec<String>>>,
     destroyed_streams: Arc<StdMutex<Vec<Vec<u32>>>>,
     captures_created: Arc<StdMutex<usize>>,
+    cursor_modes: Arc<StdMutex<Vec<CursorMode>>>,
     /// Whether the mock input backend speaks EIS.
     eis: Arc<std::sync::atomic::AtomicBool>,
     /// The sessions that have input devices.
@@ -176,9 +177,10 @@ impl CaptureBackend for MockCapture {
     fn create_capture_session(
         &mut self,
         sources: &[SourceInfo],
-        _cursor_mode: CursorMode,
+        cursor_mode: CursorMode,
     ) -> Result<Vec<StreamInfo>> {
         *self.recorded.captures_created.lock().unwrap() += 1;
+        self.recorded.cursor_modes.lock().unwrap().push(cursor_mode);
         Ok(sources
             .iter()
             .map(|s| StreamInfo {
@@ -673,7 +675,10 @@ async fn started_with_stream(portal: &Portal, owner: &Connection, tag: &str) -> 
             .select_sources(sources.clone())
             .unwrap();
         manager
-            .set_source_offer(&path(&session), SourceOffer::chosen(sources, false))
+            .set_source_offer(
+                &path(&session),
+                SourceOffer::chosen(sources, false, CursorMode::Embedded),
+            )
             .unwrap();
     }
     let reply = call(
@@ -1601,6 +1606,43 @@ async fn closing_the_session_or_its_request_dismisses_a_pending_dialog() {
         assert!(!portal.session_exists(&session).await);
     }
     assert!(portal.recorded.injected.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn capture_uses_the_cursor_mode_chosen_with_the_sources() {
+    let Some(portal) = Portal::start().await else {
+        return;
+    };
+    let owner = portal.client().await;
+    portal.set_source_selection(None, AutoSelect::First).await;
+    let hidden = || {
+        let mut options = no_options();
+        options.insert("cursor_mode", Variant::from(CursorMode::Hidden.to_bits()));
+        options
+    };
+
+    let (session, code) = screen_cast_select(&owner, "cursor", APP_ID, hidden()).await;
+    assert_eq!(code, 0);
+    screen_cast_start(&owner, &session, "cursor", APP_ID).await;
+
+    // A RemoteDesktop session takes its sources through ScreenCast too.
+    let session = create_remote_desktop(&owner, "cursor_rd").await;
+    select_devices(&owner, &session, "cursor_rd").await;
+    let request = path("/org/freedesktop/portal/desktop/request/test/cursor_rd_ss");
+    let body = (request, path(&session), APP_ID, hidden());
+    let reply = call(&owner, PATH, SCREEN_CAST, "SelectSources", &body)
+        .await
+        .unwrap();
+    assert_eq!(response_code(&reply), 0);
+    let reply = remote_desktop_start(&owner, &session, "cursor_rd")
+        .await
+        .unwrap();
+    assert_eq!(response_code(&reply), 0);
+
+    assert_eq!(
+        portal.recorded.cursor_modes.lock().unwrap().as_slice(),
+        [CursorMode::Hidden, CursorMode::Hidden]
+    );
 }
 
 #[tokio::test]

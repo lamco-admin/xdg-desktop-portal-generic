@@ -448,7 +448,7 @@ fn offered_source_index(id: &str, source_count: usize) -> fdo::Result<usize> {
 #[expect(clippy::unwrap_used, reason = "deterministic test fixtures")]
 mod tests {
     use super::*;
-    use crate::types::SourceType;
+    use crate::types::{CursorMode, SourceType};
 
     fn sources() -> Vec<SourceInfo> {
         ["eDP-1", "DP-1", "HDMI-A-1"]
@@ -665,12 +665,13 @@ mod tests {
             sources: sources(),
             multiple: true,
             preselect_all: false,
+            cursor_mode: CursorMode::default(),
         };
         let names = |sources: Vec<SourceInfo>| -> Vec<String> {
             sources.into_iter().map(|source| source.name).collect()
         };
         assert_eq!(names(unasked_selection(Some(&every))), ["eDP-1"]);
-        let chosen = SourceOffer::chosen(sources()[1..].to_vec(), true);
+        let chosen = SourceOffer::chosen(sources()[1..].to_vec(), true, CursorMode::default());
         assert_eq!(
             names(unasked_selection(Some(&chosen))),
             ["DP-1", "HDMI-A-1"]

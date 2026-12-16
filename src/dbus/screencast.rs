@@ -333,6 +333,8 @@ impl ScreenCastInterface {
         let multiple = Self::get_multiple(&options);
         let restore_data = Self::parse_restore_data(&options);
         let persist_mode = Self::get_persist_mode(&options);
+        // `cursor_mode` is a SelectSources option; Start's options don't carry it.
+        let cursor_mode = Self::get_cursor_mode(&options);
 
         // Check the caller, and redeem a restore grant if one is offered,
         // before asking anyone anything.
@@ -402,8 +404,9 @@ impl ScreenCastInterface {
                 sources,
                 multiple,
                 preselect_all: false,
+                cursor_mode,
             },
-            None => SourceOffer::chosen(selected_sources.clone(), multiple),
+            None => SourceOffer::chosen(selected_sources.clone(), multiple, cursor_mode),
         };
 
         let mut manager = self.session_manager.lock().await;
@@ -463,7 +466,7 @@ impl ScreenCastInterface {
         );
         let request = super::RequestGuard::register(server, &handle, request_iface).await?;
 
-        let cursor_mode = Self::get_cursor_mode(&options);
+        let _ = &options;
 
         // Ask the user before creating anything, without holding the session
         // manager: closing the session while the dialog is open dismisses it.
@@ -509,7 +512,7 @@ impl ScreenCastInterface {
         // Create capture streams via capture backend
         let mut backend = self.capture_backend.lock().await;
         let mut streams = backend
-            .create_capture_session(&sources, cursor_mode)
+            .create_capture_session(&sources, offer.cursor_mode)
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
 
         drop(backend);
