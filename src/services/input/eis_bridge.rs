@@ -318,7 +318,10 @@ fn inject_text_utf8(
     let mut time_usec = base_time_usec;
     for c in text.chars() {
         let keysym = char_to_keysym(c);
-        let Some(keycode) = wlr.keysym_to_keycode(keysym) else {
+        let (Some(press), Some(release)) = (
+            wlr.keysym_key_events(keysym, KeyState::Pressed, time_usec),
+            wlr.keysym_key_events(keysym, KeyState::Released, time_usec + 1000),
+        ) else {
             tracing::warn!(
                 session_id = %session_id,
                 ch = %c,
@@ -328,18 +331,9 @@ fn inject_text_utf8(
             continue;
         };
         let events = pending_events.entry(session_id.to_string()).or_default();
-        events.push(InputEvent::Keyboard(KeyboardEvent {
-            keycode,
-            state: KeyState::Pressed,
-            time_usec,
-        }));
-        time_usec += 1000;
-        events.push(InputEvent::Keyboard(KeyboardEvent {
-            keycode,
-            state: KeyState::Released,
-            time_usec,
-        }));
-        time_usec += 1000;
+        events.extend(press);
+        events.extend(release);
+        time_usec += 2000;
     }
 }
 
@@ -585,24 +579,20 @@ impl InputBackend for EisBridgeBackend {
                                     );
                                     continue;
                                 }
-                                match self.wlr.keysym_to_keycode(text_keysym.keysym) {
-                                    Some(keycode) => {
-                                        let state = match text_keysym.state {
-                                            reis::eis::keyboard::KeyState::Press => {
-                                                KeyState::Pressed
-                                            }
-                                            reis::eis::keyboard::KeyState::Released => {
-                                                KeyState::Released
-                                            }
-                                        };
+                                let state = match text_keysym.state {
+                                    reis::eis::keyboard::KeyState::Press => KeyState::Pressed,
+                                    reis::eis::keyboard::KeyState::Released => KeyState::Released,
+                                };
+                                match self.wlr.keysym_key_events(
+                                    text_keysym.keysym,
+                                    state,
+                                    text_keysym.time,
+                                ) {
+                                    Some(events) => {
                                         self.pending_events
                                             .entry(session_id.clone())
                                             .or_default()
-                                            .push(InputEvent::Keyboard(KeyboardEvent {
-                                                keycode,
-                                                state,
-                                                time_usec: text_keysym.time,
-                                            }));
+                                            .extend(events);
                                     }
                                     None => {
                                         tracing::warn!(
@@ -702,6 +692,15 @@ impl InputBackend for EisBridgeBackend {
     fn keysym_to_keycode(&mut self, keysym: u32) -> Option<u32> {
         // Delegate to wlr backend's XKB keymap
         self.wlr.keysym_to_keycode(keysym)
+    }
+
+    fn keysym_key_events(
+        &mut self,
+        keysym: u32,
+        state: KeyState,
+        time_usec: u64,
+    ) -> Option<Vec<InputEvent>> {
+        self.wlr.keysym_key_events(keysym, state, time_usec)
     }
 
     fn set_health_sender(&mut self, tx: crate::health::HealthSender) {
