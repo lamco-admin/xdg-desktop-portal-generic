@@ -8,6 +8,7 @@ use std::{
     os::fd::{FromRawFd, OwnedFd},
     path::Path,
     rc::Rc,
+    sync::OnceLock,
 };
 
 use libloading::Library;
@@ -29,6 +30,11 @@ type ObjectPlaneU32 = unsafe extern "C" fn(*mut c_void, c_int) -> u32;
 type ObjectPlaneFd = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 
 /// The libgbm functions, and the library keeping them loaded.
+///
+/// One copy is loaded for the life of the process, so a device that is dropped never closes the library.
+/// A driver library can keep state that a closed library leaves dangling: A closed libEGL_nvidia crashed lamco-rdp-server
+/// on NVIDIA 595.112 that way.
+/// libgbm loads driver backends too, so it is kept loaded as well.
 struct Api {
     create_device: CreateDevice,
     destroy_device: DestroyDevice,
@@ -42,7 +48,14 @@ struct Api {
     _library: Library,
 }
 
+static API: OnceLock<Option<Api>> = OnceLock::new();
+
 impl Api {
+    /// The loaded library, or `None` when libgbm isn't available.
+    fn shared() -> Option<&'static Self> {
+        API.get_or_init(Self::load).as_ref()
+    }
+
     #[expect(unsafe_code, reason = "loading libgbm and its symbols")]
     fn load() -> Option<Self> {
         // SAFETY: libgbm has no initializer with side effects, and each symbol
@@ -77,7 +90,7 @@ impl Api {
 
 /// A render device that buffers can be allocated on.
 pub(crate) struct GbmDevice {
-    api: Api,
+    api: &'static Api,
     device: *mut c_void,
     /// The device's descriptor, which libgbm keeps using.
     _node: OwnedFd,
@@ -94,7 +107,7 @@ impl GbmDevice {
     #[expect(unsafe_code, reason = "creating a gbm device")]
     pub(crate) fn open(node: &Path) -> Result<Rc<Self>, PortalError> {
         let fail = |what: String| PortalError::PipeWire(format!("DMA-BUF: {what}"));
-        let api = Api::load().ok_or_else(|| fail("libgbm isn't available".to_owned()))?;
+        let api = Api::shared().ok_or_else(|| fail("libgbm isn't available".to_owned()))?;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -211,14 +224,46 @@ impl Drop for GbmDevice {
 mod tests {
     use super::*;
 
-    /// Allocating on the first render node, where there is one a user can open.
-    #[test]
-    fn a_render_node_allocates_a_buffer_with_planes() {
-        let Some(node) = std::fs::read_dir("/dev/dri").ok().and_then(|dir| {
+    /// The first render node, where there is one.
+    fn first_render_node() -> Option<std::path::PathBuf> {
+        std::fs::read_dir("/dev/dri").ok().and_then(|dir| {
             dir.filter_map(Result::ok)
                 .map(|entry| entry.path())
                 .find(|path| path.to_string_lossy().contains("renderD"))
-        }) else {
+        })
+    }
+
+    /// Every device shares the one loaded library, so no device closes it.
+    #[test]
+    fn the_library_is_loaded_once() {
+        let (Some(first), Some(second)) = (Api::shared(), Api::shared()) else {
+            return;
+        };
+        assert!(std::ptr::eq(first, second));
+    }
+
+    /// A device opened after another was dropped, as a second client does, allocates as the first did.
+    #[test]
+    fn a_device_opened_after_another_was_dropped_allocates() {
+        let Some(node) = first_render_node() else {
+            return;
+        };
+        let Ok(first) = GbmDevice::open(&node) else {
+            return;
+        };
+        drop(first);
+        let Ok(second) = GbmDevice::open(&node) else {
+            panic!("the second device didn't open after the first was dropped");
+        };
+        if let Ok(buffer) = second.allocate(64, 32, super::super::XRGB8888, &[0]) {
+            assert!(!buffer.planes.is_empty());
+        }
+    }
+
+    /// Allocating on the first render node, where there is one a user can open.
+    #[test]
+    fn a_render_node_allocates_a_buffer_with_planes() {
+        let Some(node) = first_render_node() else {
             return;
         };
         let Ok(device) = GbmDevice::open(&node) else {
