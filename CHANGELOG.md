@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A keysym that needs Shift types its own symbol.** A keysym the keymap has on a key's shifted
+  level, such as `!` or `A`, was sent as that key without Shift, so `!` typed `1` and `A` typed `a`,
+  for `NotifyKeyboardKeysym` and for `ei_text`. Shift is now pressed and released around the key's
+  press, unless the modifiers already held type the symbol.
+
+### Added
+
+- **`InputBackend::keysym_key_events`**, a provided method: the key events that type a keysym,
+  including the Shift it may need. `keysym_to_keycode` still returns the key alone.
+
 ## [4.1.0] - 2026-12-16
 
 The direct frame channel can carry a frame as a GPU buffer, so a hardware encoder on a wlroots or Smithay
