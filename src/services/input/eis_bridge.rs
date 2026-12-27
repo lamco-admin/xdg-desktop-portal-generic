@@ -508,6 +508,7 @@ impl InputBackend for EisBridgeBackend {
                                     "EIS device ready() received; resuming"
                                 );
                                 ready.device.resumed();
+                                session.flush();
                             }
                             // ei_scroll.scroll_discrete's wire value is "fractions or
                             // multiples of 120" (one full click == 120), not a plain
@@ -568,6 +569,7 @@ impl InputBackend for EisBridgeBackend {
                                     "EIS client released a device; completing teardown"
                                 );
                                 closed.device.remove();
+                                session.flush();
                             }
                             // ei_text.keysym injection request (sender-context client
                             // asking us to emulate a composed/Unicode keysym rather

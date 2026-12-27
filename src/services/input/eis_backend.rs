@@ -431,6 +431,11 @@ impl EisSession {
         events
     }
 
+    /// Flush any buffered server-to-client EIS events to the socket.
+    pub fn flush(&self) {
+        let _ = self.context.flush();
+    }
+
     /// Check if the handshake is complete and the session is active
     /// (either direction).
     pub fn is_active(&self) -> bool {
