@@ -156,6 +156,25 @@ pub trait InputBackend: Send + Sync {
         Ok(())
     }
 
+    /// Set Caps Lock and Num Lock for the keys this session types, whatever
+    /// they were. For a remote desktop, whose client says which locks are on
+    /// at its end.
+    ///
+    /// Returns whether it was done: `false` from a backend that has no way to,
+    /// and for a session without a keyboard.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the compositor can't be told.
+    fn set_lock_states(
+        &mut self,
+        _session_id: &str,
+        _caps_lock: bool,
+        _num_lock: bool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Process pending events (for event-loop integration).
     ///
     /// For EIS: Processes incoming client events from the socket.

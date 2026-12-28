@@ -422,6 +422,15 @@ impl InputBackend for EisBridgeBackend {
         self.wlr.inject_event(session_id, event)
     }
 
+    fn set_lock_states(
+        &mut self,
+        session_id: &str,
+        caps_lock: bool,
+        num_lock: bool,
+    ) -> Result<bool> {
+        self.wlr.set_lock_states(session_id, caps_lock, num_lock)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one sequential per-session loop -- health-signal harvesting, the \

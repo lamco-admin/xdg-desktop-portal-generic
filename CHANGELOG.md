@@ -17,11 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   level, such as `!` or `A`, was sent as that key without Shift, so `!` typed `1` and `A` typed `a`,
   for `NotifyKeyboardKeysym` and for `ei_text`. Shift is now pressed and released around the key's
   press, unless the modifiers already held type the symbol.
+- **Typing a character the layout has no key for no longer turns the locks off.** Such a character gets a
+  key of its own in a new keymap, and the keyboard's state started over with it, so Caps Lock, Num Lock and
+  a modifier held at that moment were forgotten.
 
 ### Added
 
 - **`InputBackend::keysym_key_events`**, a provided method: the key events that type a keysym,
   including the Shift it may need. `keysym_to_keycode` still returns the key alone.
+- **Caps Lock and Num Lock can be set.** `InputBackend::set_lock_states` sets both for the keys a session
+  types, for a remote desktop whose client says which locks are on at its end. The wlroots virtual keyboard
+  does it, also behind EIS; other backends answer `false`. With Caps Lock on, a keysym still types its own
+  symbol: `a` is pressed with Shift, `A` without.
 
 ## [4.1.0] - 2026-12-16
 

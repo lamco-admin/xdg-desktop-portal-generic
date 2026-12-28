@@ -58,6 +58,10 @@ struct XkbData {
     /// Live xkb state — updated on every keyboard key event so the serialized
     /// modifier mask sent to virtual-keyboard `modifiers()` reflects the
     /// current depressed/latched/locked set.
+    ///
+    /// It stays on the base keymap when `keymap` changes: The pool's keys type
+    /// characters and set no modifier, and a new state would forget the locks
+    /// and the keys held down.
     state: xkbcommon::xkb::State,
     /// Serialized form of `keymap` — the *currently active* keymap text,
     /// uploaded to every session's virtual keyboard. Changes whenever
@@ -278,6 +282,105 @@ fn splice_dynamic_keysyms(
     }
 
     Some(out)
+}
+
+impl XkbData {
+    /// Bind a pool keycode to `keysym`, and recompile the keymap when that
+    /// changed a binding. Returns the evdev keycode and whether it did.
+    fn bind(&mut self, keysym: u32) -> Option<(u32, bool)> {
+        use xkbcommon::xkb;
+
+        let (slot, changed) = self.dynamic_pool.resolve(keysym);
+        let evdev_keycode = DYNAMIC_POOL_EVDEV_CODES[slot];
+        if !changed {
+            return Some((evdev_keycode, false));
+        }
+
+        let Some(spliced) = splice_dynamic_keysyms(
+            &self.base_keymap_string,
+            &self.pool_key_names,
+            &self.dynamic_pool,
+        ) else {
+            tracing::error!(keysym, "Failed to splice dynamic keysym into keymap text");
+            return None;
+        };
+
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let Some(new_keymap) = xkb::Keymap::new_from_string(
+            &context,
+            spliced.clone(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        ) else {
+            tracing::error!(
+                keysym,
+                "Spliced keymap failed to recompile; keeping prior keymap"
+            );
+            return None;
+        };
+
+        self.keymap = new_keymap;
+        self.keymap_string = spliced;
+        Some((evdev_keycode, true))
+    }
+
+    /// Lock or unlock Caps Lock and Num Lock, and leave every other modifier
+    /// as it is.
+    fn set_locks(&mut self, caps_lock: bool, num_lock: bool) {
+        use xkbcommon::xkb;
+
+        let mut locked = self.state.serialize_mods(xkb::STATE_MODS_LOCKED);
+        for (name, on) in [
+            (xkb::MOD_NAME_CAPS, caps_lock),
+            (xkb::MOD_NAME_NUM, num_lock),
+        ] {
+            // A keymap without the modifier answers with an index past the mask.
+            let index = self.state.get_keymap().mod_get_index(name);
+            let mask = 1u32.checked_shl(index).unwrap_or(0);
+            locked = if on { locked | mask } else { locked & !mask };
+        }
+        self.state.update_mask(
+            self.state.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+            self.state.serialize_mods(xkb::STATE_MODS_LATCHED),
+            locked,
+            self.state.serialize_layout(xkb::STATE_LAYOUT_DEPRESSED),
+            self.state.serialize_layout(xkb::STATE_LAYOUT_LATCHED),
+            self.state.serialize_layout(xkb::STATE_LAYOUT_LOCKED),
+        );
+    }
+
+    /// Whether Shift has to be held for `key` to type `keysym`, with the
+    /// modifiers as they are now. `!` is Shift+1, unless Shift is down already.
+    /// Under Caps Lock it's `a` that needs Shift, and `A` that doesn't.
+    fn needs_shift(&self, key: LayoutKey, keysym: u32) -> bool {
+        use xkbcommon::xkb;
+
+        let typed = |keycode: u32| self.state.key_get_one_sym((keycode + 8).into()).raw();
+        match key {
+            LayoutKey::Shifted(keycode) => typed(keycode) != keysym,
+            // A pool key types its one symbol whatever is held.
+            LayoutKey::Plain(keycode) => {
+                !DYNAMIC_POOL_EVDEV_CODES.contains(&keycode)
+                    && self
+                        .state
+                        .mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_LOCKED)
+                    && typed(keycode) != keysym
+            }
+        }
+    }
+
+    /// Tell a virtual keyboard the modifiers as they are now: The compositor
+    /// doesn't work them out from its keys.
+    fn send_modifiers(&self, keyboard: &ZwpVirtualKeyboardV1) {
+        use xkbcommon::xkb;
+
+        keyboard.modifiers(
+            self.state.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+            self.state.serialize_mods(xkb::STATE_MODS_LATCHED),
+            self.state.serialize_mods(xkb::STATE_MODS_LOCKED),
+            self.state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
+        );
+    }
 }
 
 // SAFETY: xkbcommon Keymap and State are internally reference-counted and
@@ -944,14 +1047,7 @@ impl WlrInputBackend {
                         };
                         let xkb_keycode: xkb::Keycode = (keycode.saturating_add(8)).into();
                         xkb_data.state.update_key(xkb_keycode, direction);
-
-                        let mods_depressed =
-                            xkb_data.state.serialize_mods(xkb::STATE_MODS_DEPRESSED);
-                        let mods_latched = xkb_data.state.serialize_mods(xkb::STATE_MODS_LATCHED);
-                        let mods_locked = xkb_data.state.serialize_mods(xkb::STATE_MODS_LOCKED);
-                        let group = xkb_data.state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE);
-
-                        keyboard.modifiers(mods_depressed, mods_latched, mods_locked, group);
+                        xkb_data.send_modifiers(keyboard);
                     }
 
                     keyboard.key(time_ms(time_usec), keycode, wl_state);
@@ -1047,51 +1143,15 @@ impl WlrInputBackend {
     /// Bind a dynamic pool keycode to `keysym`, for a character the layout
     /// has no key for.
     fn pool_keycode(&mut self, keysym: u32) -> Option<u32> {
-        use xkbcommon::xkb;
-
-        // Covers CJK, accented Latin, and any other character the base layout
-        // has no key for -- see EI-TEXT-SCOPING-2026-09-07.md in lamco-admin
-        // (`~/lamco-admin/projects/xdg-desktop-portal-generic/`).
-        let xkb_data = self.state.xkb.as_mut()?;
-        let (slot, changed) = xkb_data.dynamic_pool.resolve(keysym);
-        let evdev_keycode = DYNAMIC_POOL_EVDEV_CODES[slot];
+        let (evdev_keycode, changed) = self.state.xkb.as_mut()?.bind(keysym)?;
 
         if changed {
-            let Some(spliced) = splice_dynamic_keysyms(
-                &xkb_data.base_keymap_string,
-                &xkb_data.pool_key_names,
-                &xkb_data.dynamic_pool,
-            ) else {
-                tracing::error!(keysym, "Failed to splice dynamic keysym into keymap text");
-                return None;
-            };
-
-            let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-            let Some(new_keymap) = xkb::Keymap::new_from_string(
-                &context,
-                spliced.clone(),
-                xkb::KEYMAP_FORMAT_TEXT_V1,
-                xkb::KEYMAP_COMPILE_NO_FLAGS,
-            ) else {
-                tracing::error!(
-                    keysym,
-                    "Spliced keymap failed to recompile; keeping prior keymap"
-                );
-                return None;
-            };
-
-            xkb_data.state = xkb::State::new(&new_keymap);
-            xkb_data.keymap = new_keymap;
-            xkb_data.keymap_string = spliced;
-
             tracing::debug!(
                 keysym,
                 keycode = evdev_keycode,
                 "Dynamically bound keycode for keysym; re-uploading keymap to active sessions"
             );
 
-            // xkb_data's borrow ends here (last use above); re-borrow self
-            // to reach `sessions` and `flush()`.
             let keymap_string = self.state.xkb.as_ref()?.keymap_string.clone();
             for ctx in self.sessions.values() {
                 if let Some(ref keyboard) = ctx.keyboard
@@ -1250,12 +1310,10 @@ impl InputBackend for WlrInputBackend {
         };
         let xkb_data = self.state.xkb.as_ref()?;
         let keycode = match Self::layout_key(&xkb_data.keymap, keysym) {
-            // `!` is Shift+1. Unless the modifiers already held make the key
-            // type the keysym, hold Shift for the press alone.
-            Some(LayoutKey::Shifted(keycode))
-                if state == KeyState::Pressed
-                    && xkb_data.state.key_get_one_sym((keycode + 8).into()).raw() != keysym =>
+            Some(layout_key)
+                if state == KeyState::Pressed && xkb_data.needs_shift(layout_key, keysym) =>
             {
+                let (LayoutKey::Plain(keycode) | LayoutKey::Shifted(keycode)) = layout_key;
                 return Some(vec![
                     key(SYNTHETIC_SHIFT, KeyState::Pressed),
                     key(keycode, KeyState::Pressed),
@@ -1266,6 +1324,28 @@ impl InputBackend for WlrInputBackend {
             None => self.pool_keycode(keysym)?,
         };
         Some(vec![key(keycode, state)])
+    }
+
+    fn set_lock_states(
+        &mut self,
+        session_id: &str,
+        caps_lock: bool,
+        num_lock: bool,
+    ) -> Result<bool> {
+        let Some(keyboard) = self
+            .sessions
+            .get(session_id)
+            .and_then(|ctx| ctx.keyboard.as_ref())
+        else {
+            return Ok(false);
+        };
+        let Some(xkb_data) = self.state.xkb.as_mut() else {
+            return Ok(false);
+        };
+        xkb_data.set_locks(caps_lock, num_lock);
+        xkb_data.send_modifiers(keyboard);
+        self.flush()?;
+        Ok(true)
     }
 
     fn set_health_sender(&mut self, tx: crate::health::HealthSender) {
@@ -1481,6 +1561,69 @@ mod tests {
         assert_eq!(names[0], "FK13");
     }
 
+    // Bits of the masks the virtual keyboard takes.
+    const SHIFT: u32 = 1 << 0;
+    const CAPS: u32 = 1 << 1;
+    const NUM: u32 = 1 << 4;
+
+    fn depressed_and_locked(xkb: &XkbData) -> (u32, u32) {
+        use xkbcommon::xkb::{STATE_MODS_DEPRESSED, STATE_MODS_LOCKED};
+        (
+            xkb.state.serialize_mods(STATE_MODS_DEPRESSED),
+            xkb.state.serialize_mods(STATE_MODS_LOCKED),
+        )
+    }
+
+    fn press(xkb: &mut XkbData, evdev_keycode: u32, down: bool) {
+        use xkbcommon::xkb::KeyDirection;
+        let direction = if down {
+            KeyDirection::Down
+        } else {
+            KeyDirection::Up
+        };
+        xkb.state.update_key((evdev_keycode + 8).into(), direction);
+    }
+
+    #[test]
+    fn locks_are_set_beside_a_held_key_that_still_comes_up() {
+        let mut state = WlrState::default();
+        WlrInputBackend::init_xkb(&mut state).expect("XKB init should succeed");
+        let xkb = state.xkb.as_mut().expect("XKB data should be set");
+
+        press(xkb, 42, true);
+        xkb.set_locks(true, true);
+        assert_eq!(depressed_and_locked(xkb), (SHIFT, CAPS | NUM));
+        xkb.set_locks(false, true);
+        assert_eq!(depressed_and_locked(xkb), (SHIFT, NUM));
+        press(xkb, 42, false);
+        assert_eq!(depressed_and_locked(xkb), (0, NUM));
+
+        // The Caps Lock key goes on from the state that was set.
+        xkb.set_locks(true, false);
+        press(xkb, 58, true);
+        press(xkb, 58, false);
+        assert_eq!(depressed_and_locked(xkb), (0, 0));
+    }
+
+    #[test]
+    fn a_character_with_no_key_of_its_own_leaves_locks_and_held_keys_alone() {
+        let mut state = WlrState::default();
+        WlrInputBackend::init_xkb(&mut state).expect("XKB init should succeed");
+        let xkb = state.xkb.as_mut().expect("XKB data should be set");
+
+        press(xkb, 42, true);
+        xkb.set_locks(true, true);
+        let (keycode, changed) = xkb.bind(0x0100_30AB).expect("Katakana KA gets a key");
+        assert!(changed);
+        assert_eq!(depressed_and_locked(xkb), (SHIFT, CAPS | NUM));
+
+        press(xkb, keycode, true);
+        press(xkb, keycode, false);
+        press(xkb, 42, false);
+        assert_eq!(depressed_and_locked(xkb), (0, CAPS | NUM));
+        assert_eq!(xkb.bind(0x0100_30AB), Some((keycode, false)));
+    }
+
     #[test]
     fn test_splice_dynamic_keysyms_recompiles_and_resolves() {
         use xkbcommon::xkb;
@@ -1614,6 +1757,35 @@ mod tests {
         assert_eq!(layout_key(0x7e), Some(LayoutKey::Shifted(41)));
         // A CJK character has no key in the layout.
         assert_eq!(layout_key(0x0100_4e2d), None);
+    }
+
+    // oracle: a keysym sent as the key that has it types `A` for `a` under Caps Lock
+    #[test]
+    fn a_keysym_types_its_own_symbol_whatever_the_locks_are() {
+        let mut state = WlrState::default();
+        WlrInputBackend::init_xkb(&mut state).unwrap();
+        let xkb = state.xkb.as_mut().unwrap();
+        xkb.bind(0x0100_30AB).expect("Katakana KA gets a key");
+        let needs_shift = |xkb: &XkbData, keysym| {
+            let key = WlrInputBackend::layout_key(&xkb.keymap, keysym).expect("a key");
+            xkb.needs_shift(key, keysym)
+        };
+        // `a`, `A`, `1`, `!`, KA
+        let typed = [0x61, 0x41, 0x31, 0x21, 0x0100_30AB];
+
+        assert_eq!(
+            typed.map(|keysym| needs_shift(xkb, keysym)),
+            [false, true, false, true, false],
+            "no lock"
+        );
+        xkb.set_locks(true, true);
+        assert_eq!(
+            typed.map(|keysym| needs_shift(xkb, keysym)),
+            [true, false, false, true, false],
+            "Caps Lock and Num Lock"
+        );
+        press(xkb, 42, true);
+        assert!(!needs_shift(xkb, 0x61), "Shift is down already");
     }
 
     #[test]
