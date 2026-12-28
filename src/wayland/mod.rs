@@ -936,6 +936,26 @@ impl WaylandConnection {
         capture_rx: mpsc::Receiver<CaptureCommand>,
     ) {
         tracing::info!("Starting Wayland event loop");
+        let ended = self.serve_events(&stop, &capture_rx);
+        tracing::info!("Wayland event loop stopped");
+        // A consumer that only sees frames stop can't tell a still screen from a compositor that
+        // is gone, and would keep its client on the last picture. This thread is no async task,
+        // so the send may wait for room: The event must not be the one that is dropped.
+        if let Err(reason) = ended
+            && let Some(health_tx) = &self.health_tx
+        {
+            let _ = health_tx
+                .blocking_send(crate::health::PortalHealthEvent::CompositorDisconnected { reason });
+        }
+    }
+
+    /// The event loop itself, until `stop` is set. The error says how the
+    /// connection to the compositor ended.
+    fn serve_events(
+        &mut self,
+        stop: &AtomicBool,
+        capture_rx: &mpsc::Receiver<CaptureCommand>,
+    ) -> std::result::Result<(), String> {
         self.state.transient_output.defer_create_replies = true;
 
         let fd = self.connection.as_fd().as_raw_fd();
@@ -976,11 +996,11 @@ impl WaylandConnection {
                     continue;
                 }
                 tracing::error!("Wayland event loop poll error: {}", err);
-                break;
+                return Err(format!("poll failed: {err}"));
             }
 
             // Process capture commands from backends
-            self.process_capture_commands(&capture_rx);
+            self.process_capture_commands(capture_rx);
 
             // Process InputCapture barrier-surface commands, if configured
             self.process_input_capture_commands();
@@ -1028,7 +1048,7 @@ impl WaylandConnection {
                     }
                     Err(e) => {
                         tracing::error!("Wayland read_events error: {}", e);
-                        break;
+                        return Err(format!("reading from the compositor failed: {e}"));
                     }
                 }
             }
@@ -1043,7 +1063,7 @@ impl WaylandConnection {
                 }
                 Err(e) => {
                     tracing::error!("Wayland dispatch error: {}", e);
-                    break;
+                    return Err(format!("dispatching the compositor's events failed: {e}"));
                 }
             }
 
@@ -1060,12 +1080,12 @@ impl WaylandConnection {
                 }
                 Err(e) => {
                     tracing::error!("Wayland flush error: {}", e);
-                    break;
+                    return Err(format!("writing to the compositor failed: {e}"));
                 }
             }
         }
 
-        tracing::info!("Wayland event loop stopped");
+        Ok(())
     }
 
     /// Check if the ext-image-copy-capture protocol is available.

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking: `PortalHealthEvent` has a new variant and is `#[non_exhaustive]`.** A `match` on it needs a
+  wildcard arm from now on, and a later variant breaks nothing.
+
 ### Fixed
 
 - **A screen cast captures the cursor in the mode chosen with its sources.** `cursor_mode` is an
@@ -33,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`InputBackend::keysym_key_events`**, a provided method: the key events that type a keysym,
   including the Shift it may need. `keysym_to_keycode` still returns the key alone.
+- **`PortalHealthEvent::CompositorDisconnected`** says that the Wayland connection ended while the event loop
+  was running: The compositor exited, was killed or closed it. A consumer saw only that no more frames came,
+  as on a still screen.
 - **Caps Lock and Num Lock can be set.** `InputBackend::set_lock_states` sets both for the keys a session
   types, for a remote desktop whose client says which locks are on at its end. The wlroots virtual keyboard
   does it, also behind EIS; other backends answer `false`. With Caps Lock on, a keysym still types its own

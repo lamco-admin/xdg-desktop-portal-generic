@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 /// Each variant carries enough context for the consumer to update its
 /// health model without querying back into the portal.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum PortalHealthEvent {
     // --- Capture ---
     /// Frame captured successfully with timing data.
@@ -74,6 +75,14 @@ pub enum PortalHealthEvent {
         events_failed: u64,
         /// Which input protocol is in use.
         protocol: InputProtocolType,
+    },
+
+    /// The Wayland connection to the compositor ended while the event loop was running: The
+    /// compositor exited, was killed, or closed the connection. Every capture, the input and the
+    /// clipboard on it are gone, and nothing more arrives on this connection.
+    CompositorDisconnected {
+        /// What the event loop saw when it ended.
+        reason: String,
     },
 
     /// Input backend disconnected or failed.
