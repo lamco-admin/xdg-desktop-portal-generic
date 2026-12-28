@@ -906,7 +906,6 @@ impl WlrInputBackend {
                     let nx = nx.clamp(0.0, 1.0);
                     let ny = ny.clamp(0.0, 1.0);
 
-                    let extent = 10000u32;
                     let mapping_hit = self.stream_mappings.contains_key(&stream);
                     let (abs_x, abs_y) = if let Some(mapping) = self.stream_mappings.get(&stream) {
                         // Translate normalized stream coords to compositor-global pixels
@@ -923,14 +922,13 @@ impl WlrInputBackend {
                         let pixel_y = f64::from(shown.y) + ny * f64::from(shown.height);
                         let layout_x = pixel_x - f64::from(origin_x);
                         let layout_y = pixel_y - f64::from(origin_y);
-                        let ax = ((layout_x / f64::from(total_w)) * f64::from(extent)) as u32;
-                        let ay = ((layout_y / f64::from(total_h)) * f64::from(extent)) as u32;
-                        (ax, ay)
+                        (
+                            on_grid(layout_x / f64::from(total_w)),
+                            on_grid(layout_y / f64::from(total_h)),
+                        )
                     } else {
                         // No mapping: project normalized coords directly to wlr extent.
-                        let ax = (nx * f64::from(extent)) as u32;
-                        let ay = (ny * f64::from(extent)) as u32;
-                        (ax, ay)
+                        (on_grid(nx), on_grid(ny))
                     };
 
                     tracing::trace!(
@@ -943,12 +941,18 @@ impl WlrInputBackend {
                         ny,
                         abs_x,
                         abs_y,
-                        wlr_extent = extent,
+                        wlr_extent = POINTER_GRID,
                         mapping_hit,
                         "wlr inject MotionAbsolute"
                     );
 
-                    pointer.motion_absolute(time_ms(time_usec), abs_x, abs_y, extent, extent);
+                    pointer.motion_absolute(
+                        time_ms(time_usec),
+                        abs_x,
+                        abs_y,
+                        POINTER_GRID,
+                        POINTER_GRID,
+                    );
                 }
             }
 
@@ -1462,9 +1466,36 @@ impl Dispatch<WlSeat, ()> for WlrState {
     }
 }
 
+/// The steps the virtual pointer's absolute positions are given in, across the whole layout. At 10000
+/// a step on several wide outputs was up to a pixel or more, and some columns couldn't be reached.
+const POINTER_GRID: u32 = 1 << 18;
+
+/// The step at `fraction` of the layout, or the next one: Just past a pixel's edge is still that pixel,
+/// and just before it is its neighbor, which is what a click would hit.
+fn on_grid(fraction: f64) -> u32 {
+    (fraction.clamp(0.0, 1.0) * f64::from(POINTER_GRID)).ceil() as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // oracle: on outputs 6280 wide together, column 640 of one came out at 639.44
+    #[test]
+    fn every_pixel_of_a_wide_layout_is_reached_and_not_the_one_before_it() {
+        for total in [1280_u32, 6280, 3 * 3840, 4 * 7680] {
+            for column in 0..total {
+                let step = on_grid(f64::from(column) / f64::from(total));
+                let there = f64::from(step) / f64::from(POINTER_GRID) * f64::from(total);
+                let past = there - f64::from(column);
+                assert!(
+                    (-1e-6..0.13).contains(&past),
+                    "{column} of {total}: {there}"
+                );
+            }
+        }
+        assert_eq!(on_grid(1.0), POINTER_GRID);
+    }
 
     #[test]
     fn test_wlr_state_default() {

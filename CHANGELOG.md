@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   arrived, and cosmic-comp answers at once, so the two went round as fast as they could: a full core, and
   1.67 GB more memory in cosmic-comp after a minute. Images are now asked for no more often than cursor
   updates go out. Sway answers only when the image changes and was never affected.
+- **The pointer is on the pixel it is sent to.** Absolute positions went to the compositor's virtual
+  pointer on a grid of 10000 steps over all outputs together, cut off to the step before, so the pointer
+  stood up to a pixel short of the point, and with more than 10000 pixels of outputs side by side some
+  columns couldn't be reached. The grid is 262144 steps now, and a position goes to the next one.
 
 ### Added
 
