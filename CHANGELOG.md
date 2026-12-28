@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.2.0] - 2026-12-28
+
+Input for remote desktops on wlroots compositors is more exact: The pointer is on the pixel it's sent to, a
+symbol that needs Shift types itself, and a client's Caps Lock and Num Lock can be set. The cursor mode a
+client chooses is used, following the pointer's image no longer overloads COSMIC, and a consumer is told when
+the compositor goes away. zbus is 6.9.0, which fixes RUSTSEC-2026-0724. Thanks to ParticleG for the cursor
+mode and the Shift fixes, and to Gaurav Juvekar for the EIS fix.
+
 ### Changed
 
 - **Breaking: `PortalHealthEvent` has a new variant and is `#[non_exhaustive]`.** A `match` on it needs a
@@ -33,6 +41,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pointer on a grid of 10000 steps over all outputs together, cut off to the step before, so the pointer
   stood up to a pixel short of the point, and with more than 10000 pixels of outputs side by side some
   columns couldn't be reached. The grid is 262144 steps now, and a position goes to the next one.
+
+- **An EIS client is told at once that a device resumed or went away.** The `resumed` and `destroyed` events
+  stayed in the EIS socket's buffer until something else was sent, so a client of `ei_device` version 3 could
+  wait before it typed or moved anything. The socket is now flushed after both.
+
+### Security
+
+- **A D-Bus message with an unknown header field no longer cuts the portal off from the bus**
+  (RUSTSEC-2026-0724). zbus before 6.9.0 stopped reading its connection at such a message. zbus is now 6.9.0.
 
 ### Added
 
