@@ -695,15 +695,24 @@ impl ExtCaptureState {
         changed: bool,
         qh: &QueueHandle<WaylandState>,
     ) {
+        self.request_cursor_image(node_id, qh);
         let Some(capture) = self.captures.get_mut(&node_id) else {
             return;
         };
-        if let (Some(shm), Some(cursor)) = (&self.shm, capture.cursor.as_mut()) {
-            cursor.request_image(node_id, shm, qh);
-        }
         if changed {
             capture.cursor_dirty = true;
             self.send_cursor_update(node_id);
+        }
+    }
+
+    /// Ask for the pointer's next image, no more often than cursor updates go out.
+    fn request_cursor_image(&mut self, node_id: u32, qh: &QueueHandle<WaylandState>) {
+        let interval = self.cursor_interval(node_id);
+        let (Some(shm), Some(capture)) = (&self.shm, self.captures.get_mut(&node_id)) else {
+            return;
+        };
+        if let Some(cursor) = capture.cursor.as_mut() {
+            cursor.request_image(node_id, shm, qh, interval);
         }
     }
 
@@ -1598,6 +1607,19 @@ impl ExtCaptureState {
             self.send_cursor_update(node_id);
         }
         let now = Instant::now();
+        let images: Vec<u32> = self
+            .captures
+            .iter()
+            .filter(|(_, c)| {
+                c.cursor
+                    .as_ref()
+                    .is_some_and(|cursor| cursor.image_overdue(now))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for node_id in images {
+            self.request_cursor_image(node_id, qh);
+        }
         let due: Vec<u32> = self
             .captures
             .iter()
@@ -1627,7 +1649,12 @@ impl ExtCaptureState {
             .filter(|c| c.held_back_by_pacing())
             .filter_map(|c| c.schedule.wakeup())
             .min();
-        cursor.into_iter().chain(frame).min()
+        let image = self
+            .captures
+            .values()
+            .filter_map(|c| c.cursor.as_ref()?.image_wakeup())
+            .min();
+        cursor.into_iter().chain(frame).chain(image).min()
     }
 }
 

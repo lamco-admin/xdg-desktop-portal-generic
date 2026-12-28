@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Typing a character the layout has no key for no longer turns the locks off.** Such a character gets a
   key of its own in a new keymap, and the keyboard's state started over with it, so Caps Lock, Num Lock and
   a modifier held at that moment were forgotten.
+- **Following the pointer's image no longer overloads COSMIC.** The next image was asked for as soon as one
+  arrived, and cosmic-comp answers at once, so the two went round as fast as they could: a full core, and
+  1.67 GB more memory in cosmic-comp after a minute. Images are now asked for no more often than cursor
+  updates go out. Sway answers only when the image changes and was never affected.
 
 ### Added
 

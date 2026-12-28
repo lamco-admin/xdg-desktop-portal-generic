@@ -6,7 +6,10 @@
 //! The pointer image is delivered upright, and the position in the content
 //! buffer's pixel coordinates, the space the buffer's damage is in.
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use lamco_frame_orientation::{FrameTransform, PicturePoint};
 use wayland_client::{QueueHandle, protocol::wl_shm};
@@ -16,7 +19,10 @@ use wayland_protocols::ext::image_copy_capture::v1::client::{
     ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
 };
 
-use super::{dispatch::WaylandState, ext_capture::BufferConstraints, screencopy::ShmFrameBuffer};
+use super::{
+    dispatch::WaylandState, ext_capture::BufferConstraints, pacing::Schedule,
+    screencopy::ShmFrameBuffer,
+};
 
 /// Events of a stream's cursor session.
 #[derive(Debug, Clone, Copy)]
@@ -91,6 +97,11 @@ pub(super) struct CursorCapture {
     /// cursor next changes.
     waiting: bool,
     stopped: bool,
+    /// When the next image may be asked for. A compositor may hold a frame
+    /// until the pointer's image changes, but none has to: cosmic-comp answers
+    /// each request at once, and asking again on every answer made a loop of
+    /// captures as fast as the two could talk (bug 229).
+    schedule: Schedule,
 }
 
 impl CursorCapture {
@@ -115,6 +126,7 @@ impl CursorCapture {
             serial: 0,
             waiting: false,
             stopped: false,
+            schedule: Schedule::new(Instant::now()),
         }
     }
 
@@ -230,8 +242,13 @@ impl CursorCapture {
         node_id: u32,
         shm: &wayland_client::protocol::wl_shm::WlShm,
         qh: &QueueHandle<WaylandState>,
+        interval: Duration,
     ) {
-        if self.stopped || self.waiting || self.frame.is_some() || !self.constraints.done {
+        if !self.wants_image() {
+            return;
+        }
+        let now = Instant::now();
+        if !self.schedule.try_at(now) {
             return;
         }
         let Some(format) = self.constraints.pick_format() else {
@@ -262,6 +279,22 @@ impl CursorCapture {
         }
         frame.capture();
         self.frame = Some(frame);
+        self.schedule.issued(now, interval);
+    }
+
+    /// Whether an image could be asked for now, were it time.
+    fn wants_image(&self) -> bool {
+        !self.stopped && !self.waiting && self.frame.is_none() && self.constraints.done
+    }
+
+    /// Whether a request that waited for its time may go at `now`.
+    pub(super) fn image_overdue(&self, now: Instant) -> bool {
+        self.wants_image() && self.schedule.is_overdue(now)
+    }
+
+    /// When a request that waits for its time is due, if one waits.
+    pub(super) fn image_wakeup(&self) -> Option<Instant> {
+        self.wants_image().then(|| self.schedule.wakeup()).flatten()
     }
 }
 
