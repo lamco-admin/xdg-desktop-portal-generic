@@ -342,6 +342,8 @@ impl Dispatch<WlRegistry, GlobalListContents> for WaylandState {
                         output = %output_name,
                         "wl_output global removed (unplug)"
                     );
+                    state.ext_capture.on_output_removed(name, &output_name);
+                    state.screencopy.on_output_removed(name, &output_name);
                     output.release();
                 }
             }
@@ -543,14 +545,14 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
 impl Dispatch<WlOutput, Arc<Mutex<OutputInfo>>> for WaylandState {
     fn event(
         state: &mut Self,
-        _proxy: &WlOutput,
+        proxy: &WlOutput,
         event: <WlOutput as wayland_client::Proxy>::Event,
         data: &Arc<Mutex<OutputInfo>>,
         _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         use wayland_client::protocol::wl_output::Event;
-        // The output's mode as of a `done`, handed to the captures below once the lock is released.
+        // The output's name and mode as of a `done`, handed to the captures below once the lock is released.
         let mut announced = None;
         // The output's transform from a `geometry`, handed to the screencopy captures the same way.
         let mut stated_transform = None;
@@ -620,7 +622,8 @@ impl Dispatch<WlOutput, Arc<Mutex<OutputInfo>>> for WaylandState {
                         info.refresh,
                         info.name.as_deref().unwrap_or("unnamed"),
                     );
-                    announced = Some((info.global_name, info.width, info.height));
+                    announced =
+                        Some((info.global_name, info.name.clone(), info.width, info.height));
                 }
                 _ => {}
             }
@@ -636,7 +639,16 @@ impl Dispatch<WlOutput, Arc<Mutex<OutputInfo>>> for WaylandState {
         // ext-image-copy-capture session its new constraints nor ends the frame waiting for damage
         // until something on screen changes, which held the first frame at the new size for 50 s on
         // a still desktop. The captures restart themselves when the output's mode really changed.
-        if let Some((global_name, width, height)) = announced {
+        if let Some((global_name, name, width, height)) = announced {
+            if let Some(name) = name {
+                let mode = (width, height);
+                state
+                    .ext_capture
+                    .on_output_ready(proxy, global_name, &name, mode, qh);
+                state
+                    .screencopy
+                    .on_output_ready(proxy, global_name, &name, mode, qh);
+            }
             state
                 .ext_capture
                 .on_output_mode(global_name, width, height, qh);
