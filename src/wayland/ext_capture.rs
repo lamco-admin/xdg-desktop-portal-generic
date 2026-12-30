@@ -224,6 +224,8 @@ pub struct ActiveExtCapture {
     /// The output's mode (`wl_output.mode`, in pixels) when this capture last
     /// saw it, so a later `done` can tell a real mode change from a repeat.
     output_mode: Option<(u32, u32)>,
+    /// The name of the captured output while it's gone, to find it by when it returns.
+    lost_output: Option<String>,
     /// Whether this stream carries the pointer as metadata (`Metadata` mode).
     cursor_metadata: bool,
     /// The pointer's cursor session, while the seat has a pointer.
@@ -453,6 +455,7 @@ impl ExtCaptureState {
             failures: 0,
             paint_cursors,
             output_mode: None,
+            lost_output: None,
             cursor_metadata: cursor_mode == CursorMode::Metadata,
             cursor: None,
             last_content: None,
@@ -516,6 +519,63 @@ impl ExtCaptureState {
                 "Output mode changed: restarting the ext capture session for its new constraints"
             );
             self.restart_session(node_id, qh);
+        }
+    }
+
+    /// The output `output_global_name` was removed: Its captures have no session
+    /// until it returns.
+    pub(crate) fn on_output_removed(&mut self, output_global_name: u32, output_name: &str) {
+        let lost: Vec<u32> = self
+            .captures
+            .values()
+            .filter(|c| c.output_global_name == output_global_name && c.lost_output.is_none())
+            .map(|c| c.node_id)
+            .collect();
+        for node_id in lost {
+            self.on_session_stopped(node_id);
+            let Some(capture) = self.captures.get_mut(&node_id) else {
+                continue;
+            };
+            capture.lost_output = Some(output_name.to_owned());
+            tracing::warn!(
+                node_id,
+                output = output_name,
+                "Captured output removed: waiting for it to return"
+            );
+        }
+    }
+
+    /// An output named `output_name` is ready: Captures that lost an output of
+    /// that name continue on it.
+    pub(crate) fn on_output_ready(
+        &mut self,
+        output: &WlOutput,
+        output_global_name: u32,
+        output_name: &str,
+        mode: (u32, u32),
+        qh: &QueueHandle<WaylandState>,
+    ) {
+        let mut returned = Vec::new();
+        for capture in self.captures.values_mut() {
+            if capture.lost_output.as_deref() == Some(output_name) {
+                capture.lost_output = None;
+                capture.stopped = false;
+                capture.output = output.clone();
+                capture.output_global_name = output_global_name;
+                capture.output_mode = Some(mode);
+                capture.failures = 0;
+                returned.push((capture.node_id, capture.idle));
+            }
+        }
+        for (node_id, idle) in returned {
+            tracing::info!(
+                node_id,
+                output = output_name,
+                "Captured output returned: continuing on it"
+            );
+            if !idle {
+                self.begin_session(node_id, qh);
+            }
         }
     }
 
@@ -820,6 +880,7 @@ impl ExtCaptureState {
             failures: 0,
             paint_cursors: true,
             output_mode: None,
+            lost_output: None,
             cursor_metadata: false,
             cursor: None,
             last_content: None,
@@ -838,8 +899,8 @@ impl ExtCaptureState {
             if let Some(frame) = capture.pending_frame.take() {
                 frame.destroy();
             }
-            // An idle capture has none left to destroy
-            if !capture.idle {
+            // An idle or stopped capture has none left to destroy
+            if !capture.idle && !capture.stopped {
                 capture.session.destroy();
                 capture.source.destroy();
             }
@@ -961,20 +1022,28 @@ impl ExtCaptureState {
 
     /// Handle the `stopped` event from a session.
     ///
-    /// The compositor tore down the session (e.g., output removed).
+    /// The compositor tore down the session (e.g., output removed). A stream's
+    /// capture is kept without one: If its output was removed, it continues when
+    /// the output returns.
     pub fn on_session_stopped(&mut self, node_id: u32) {
-        if let Some(capture) = self.captures.get_mut(&node_id) {
-            capture.stopped = true;
-            tracing::warn!(node_id, "ext capture session stopped by compositor");
-
-            // For screenshots, send error
-            if let Some(reply) = capture.screenshot_reply.take() {
-                let _ = reply.send(Err("Capture session stopped by compositor".to_string()));
-            }
+        let Some(capture) = self.captures.get_mut(&node_id) else {
+            return;
+        };
+        // For screenshots, send error
+        if let Some(reply) = capture.screenshot_reply.take() {
+            tracing::warn!(node_id, "Screenshot session stopped by compositor");
+            let _ = reply.send(Err("Capture session stopped by compositor".to_string()));
+            self.stop_capture(node_id);
+            return;
         }
-
-        // Clean up the stopped session
-        self.stop_capture(node_id);
+        if capture.stopped {
+            return;
+        }
+        capture.stopped = true;
+        if !capture.idle {
+            tracing::warn!(node_id, "ext capture session stopped");
+            self.end_session(node_id);
+        }
     }
 
     /// Allocate SHM buffer from constraints and request a frame capture.
@@ -1696,6 +1765,7 @@ mod tests {
             failures: 0,
             paint_cursors: false,
             output_mode: None,
+            lost_output: None,
             cursor_metadata: false,
             cursor: None,
             last_content: None,

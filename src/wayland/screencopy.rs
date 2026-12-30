@@ -320,6 +320,8 @@ pub struct ActiveCapture {
     /// The output's mode (`wl_output.mode`, in pixels) when this capture last
     /// saw it, so a later `done` can tell a real mode change from a repeat.
     output_mode: Option<(u32, u32)>,
+    /// The name of the captured output while it's gone, to find it by when it returns.
+    lost_output: Option<String>,
 }
 
 impl ActiveCapture {
@@ -652,6 +654,7 @@ impl ScreencopyState {
             pending_damage: Vec::new(),
             pending_claim: OrientationClaim::Unknown,
             output_mode: None,
+            lost_output: None,
         };
 
         self.captures.insert(node_id, capture);
@@ -723,6 +726,72 @@ impl ScreencopyState {
         }
     }
 
+    /// The output `output_global_name` was removed: Its captures ask for nothing
+    /// until it returns. A request for a released `wl_output` is never answered,
+    /// so one more would leave the capture waiting for good.
+    pub(crate) fn on_output_removed(&mut self, output_global_name: u32, output_name: &str) {
+        let lost: Vec<u32> = self
+            .captures
+            .values()
+            .filter(|c| c.output_global_name == output_global_name && c.lost_output.is_none())
+            .map(|c| c.node_id)
+            .collect();
+        for node_id in lost {
+            self.abandon_frame(node_id);
+            let Some(capture) = self.captures.get_mut(&node_id) else {
+                continue;
+            };
+            if let Some(reply) = capture.screenshot_reply.take() {
+                let _ = reply.send(Err("The output was removed".to_string()));
+                self.captures.remove(&node_id);
+                continue;
+            }
+            capture.pending_damage.clear();
+            capture.pending_claim = OrientationClaim::Unknown;
+            capture.schedule = Schedule::new(Instant::now());
+            capture.lost_output = Some(output_name.to_owned());
+            tracing::warn!(
+                node_id,
+                output = output_name,
+                "Captured output removed: waiting for it to return"
+            );
+        }
+    }
+
+    /// An output named `output_name` is ready: Captures that lost an output of
+    /// that name continue on it.
+    pub(crate) fn on_output_ready(
+        &mut self,
+        output: &WlOutput,
+        output_global_name: u32,
+        output_name: &str,
+        mode: (u32, u32),
+        qh: &QueueHandle<WaylandState>,
+    ) {
+        let mut returned = Vec::new();
+        for capture in self.captures.values_mut() {
+            if capture.lost_output.as_deref() == Some(output_name) {
+                capture.lost_output = None;
+                capture.output = output.clone();
+                capture.output_global_name = output_global_name;
+                capture.output_mode = Some(mode);
+                capture.failures = 0;
+                capture.frames_delivered = 0;
+                returned.push((capture.node_id, capture.idle));
+            }
+        }
+        for (node_id, idle) in returned {
+            tracing::info!(
+                node_id,
+                output = output_name,
+                "Captured output returned: continuing on it"
+            );
+            if !idle {
+                self.issue_next_frame_request(node_id, qh);
+            }
+        }
+    }
+
     /// Start a one-shot screenshot capture of an output.
     ///
     /// Captures a single frame and sends the pixel data through the reply
@@ -777,6 +846,7 @@ impl ScreencopyState {
             pending_damage: Vec::new(),
             pending_claim: OrientationClaim::Unknown,
             output_mode: None,
+            lost_output: None,
         };
 
         self.captures.insert(screenshot_id, capture);
@@ -1371,6 +1441,11 @@ impl ScreencopyState {
     pub fn on_frame_failed(&mut self, node_id: u32, _qh: &QueueHandle<WaylandState>) {
         self.abandon_frame(node_id);
         if let Some(capture) = self.captures.get_mut(&node_id) {
+            // The removed output's last frame can still fail after the removal
+            if capture.lost_output.is_some() {
+                return;
+            }
+
             // For screenshots, send error and remove
             if capture.screenshot_reply.is_some() {
                 if let Some(mut capture) = self.captures.remove(&node_id)
@@ -1441,6 +1516,9 @@ impl ScreencopyState {
         let Some(capture) = self.captures.get_mut(&node_id) else {
             return;
         };
+        if capture.lost_output.is_some() {
+            return;
+        }
 
         // Reset per-frame state
         capture.pending_format = None;
@@ -1710,6 +1788,7 @@ mod tests {
             pending_damage: Vec::new(),
             pending_claim: OrientationClaim::Unknown,
             output_mode: None,
+            lost_output: None,
         }
     }
 
